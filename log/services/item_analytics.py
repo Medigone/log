@@ -430,7 +430,8 @@ def item_metrics(
 			daily_qty=daily_qty,
 			unit=cost_now,
 			# Marge unitaire moyenne de la période, base de la marge menacée par une rupture.
-			unit_margin=margin / qty if qty > 0 else 0.0,
+			# Sans vente sur la période, la marge unitaire est inconnue (et non nulle).
+			unit_margin=margin / qty if qty > 0 else None,
 			thresholds=thresholds,
 			assignments=assignments,
 		)
@@ -476,6 +477,12 @@ def item_metrics(
 		"revenue_delta": _round(_delta(revenue, previous.get("revenue")), 4),
 		"margin_delta": _round(_delta(margin, prev_margin), 4),
 	}
+
+
+def _qty_text(value) -> str:
+	"""Quantité lisible : « 40 » plutôt que « 40.0 », « 2.5 » sinon."""
+	value = round(flt(value), 3)
+	return str(int(value)) if value == int(value) else str(value)
 
 
 def item_alerts(
@@ -561,6 +568,7 @@ def item_alerts(
 			)
 		elif stockout:
 			supply = simulation.get("supply") or {}
+			margin_known = stockout.get("margin_at_risk") is not None
 			uncertain = flt(supply.get("late")) + flt(supply.get("undated"))
 			optimistic = simulation.get("optimistic") or {}
 			add(
@@ -576,10 +584,12 @@ def item_alerts(
 				horizon_days=stockout["first_shortage_in_days"],
 				calculation=(
 					f"Rupture prévue le {stockout['first_shortage_date']} pendant {stockout['stockout_days']} j, "
-					f"{stockout['unmet_qty']} u. non servies à leur date x marge unitaire moyenne "
-					f"(scénario prudent ; optimiste : {optimistic.get('unmet_qty', stockout['unmet_qty'])} u.)"
+					f"{_qty_text(stockout['unmet_qty'])} u. non servies à leur date x marge unitaire moyenne "
+					f"(scénario prudent ; optimiste : {_qty_text(optimistic.get('unmet_qty', stockout['unmet_qty']))} u.)"
 				),
 			)
+			# Marge non estimable (aucune vente sur la période) : montant 0, signalé comme tel.
+			alerts[-1]["margin_known"] = margin_known
 		elif cover is not None and cover > overstock_days and stock_value > 0:
 			excess = stock_value * (1 - overstock_days / cover) - menaced
 			if excess > 0:
@@ -650,7 +660,13 @@ def finalize_items(rows: list[dict], *, days: int, stock_alerts=True, **threshol
 def impact_summary(rows: list[dict]) -> dict:
 	"""Par catégorie : montant, part estimée, articles et paliers. Les catégories ne s'additionnent pas."""
 	result = {
-		key: {"amount": 0.0, "estimated_amount": 0.0, "count": 0, "tiers": dict.fromkeys(decisions.TIERS, 0)}
+		key: {
+			"amount": 0.0,
+			"estimated_amount": 0.0,
+			"count": 0,
+			"unknown_count": 0,
+			"tiers": dict.fromkeys(decisions.TIERS, 0),
+		}
 		for key in decisions.IMPACT_CATEGORIES
 	}
 	for row in rows:
@@ -667,6 +683,8 @@ def impact_summary(rows: list[dict]) -> dict:
 				entry["count"] += 1
 				seen.add(category)
 			entry["tiers"][alert["severity"]] += 1
+			if alert.get("margin_known") is False:
+				entry["unknown_count"] += 1
 	return {
 		key: {
 			**entry,

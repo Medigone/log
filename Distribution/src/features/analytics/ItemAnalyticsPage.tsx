@@ -495,6 +495,11 @@ function ImpactCategories({ data, onPick }: { data: ItemAnalyticsData; onPick: (
               {estimated && !fullyEstimated && (
                 <p className="t-meta text-muted-foreground">dont ≈ {formatMoney(value.estimated_amount)} estimés</p>
               )}
+              {value.unknown_count ? (
+                <p className="t-meta text-muted-foreground">
+                  {value.unknown_count} article{value.unknown_count > 1 ? "s" : ""} au montant non estimable
+                </p>
+              ) : null}
               {value.tiers.urgent > 0 && (
                 <StatusBadge tone="danger" size="sm" className="mt-1">
                   {value.tiers.urgent} urgent{value.tiers.urgent > 1 ? "s" : ""}

@@ -351,7 +351,16 @@ function StockoutPanel({ simulation, uom }: { simulation: StockoutSimulation; uo
         <Fact label="Stock épuisé le" value={formatShortDate(prudent.depletion_date ?? undefined)} />
         <Fact label="Scénario prudent" value={scenario(prudent)} />
         <Fact label="Retour à la disponibilité" value={prudent.unmet_qty > 0 ? formatShortDate(prudent.recovery_date ?? undefined) : "—"} />
-        <Fact label="Marge menacée (prudent)" value={prudent.margin_at_risk > 0 ? `≈ ${formatMoney(prudent.margin_at_risk)}` : "—"} />
+        <Fact
+          label="Marge menacée (prudent)"
+          value={
+            prudent.margin_at_risk == null
+              ? "Non estimable (aucune vente sur la période)"
+              : prudent.margin_at_risk > 0
+                ? `≈ ${formatMoney(prudent.margin_at_risk)}`
+                : "—"
+          }
+        />
         <Fact label="Scénario optimiste" value={scenario(optimistic)} />
       </dl>
       <div>

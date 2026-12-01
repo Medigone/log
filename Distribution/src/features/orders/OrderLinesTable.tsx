@@ -378,7 +378,13 @@ export function OrderLinesTable({
               )}
               {line.isStockItem && stock ? (
                 <span className="text-[11.5px] leading-4 whitespace-nowrap text-muted-foreground" data-testid="stock-figures">
-                  Stock <span className="num">{formatQuantity(stock.actual_qty)}</span> · Rés. <span className="num">{formatQuantity(stock.reserved_qty)}</span> · Cmd{" "}
+                  Stock <span className="num">{formatQuantity(stock.actual_qty)}</span>
+                  {stock.sellable_qty != null && stock.actual_qty - stock.sellable_qty > 0.0005 ? (
+                    <span className="text-red-700" title="Lots périmés ou entrepôt non commercialisable">
+                      {" "}(dont <span className="num">{formatQuantity(stock.actual_qty - stock.sellable_qty)}</span> non vendables)
+                    </span>
+                  ) : null}
+                  {" "}· Rés. <span className="num">{formatQuantity(stock.reserved_qty)}</span> · Cmd{" "}
                   <span className="num">{formatQuantity(stock.ordered_qty)}</span>
                 </span>
               ) : null}

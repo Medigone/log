@@ -1183,6 +1183,12 @@ class TestStockoutRisk(unittest.TestCase):
 	def test_negative_margin_is_not_a_margin_at_risk(self):
 		self.assertEqual(self.risk(unit_margin=-5)["prudent"]["margin_at_risk"], 0)
 
+	def test_unknown_unit_margin_is_not_shown_as_zero(self):
+		# Aucune vente sur la période (commandes ouvertes seules) : marge non estimable, pas 0.
+		risk = self.risk(daily_qty=0, commitments=[_commit("S1", 150)], unit_margin=None)
+		self.assertIsNone(risk["prudent"]["margin_at_risk"])
+		self.assertEqual(risk["prudent"]["unmet_qty"], 50)
+
 	def test_demand_timeline_due_dates(self):
 		timeline = decisions.demand_timeline(
 			daily_qty=0,
@@ -1275,7 +1281,8 @@ class TestImpactCategories(unittest.TestCase):
 		)
 		alert = next(a for a in ia.item_alerts(late, days=30) if a["code"] == "low_cover")
 		self.assertEqual(alert["impact_amount"], 200)
-		self.assertIn("optimiste : 0", alert["calculation_basis"])
+		self.assertIn("optimiste : 0 u.", alert["calculation_basis"])
+		self.assertIn("4 u. non servies", alert["calculation_basis"])
 
 	def test_impact_summary_keeps_categories_apart(self):
 		rows = [

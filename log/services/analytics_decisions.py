@@ -271,7 +271,8 @@ def simulate_stockout(*, sellable, demand, receipts, today, unit_margin) -> dict
 		"stockout_days": shortage_days,
 		"unmet_qty": _round(unmet, 3),
 		"recovery_date": date_of(recovery),
-		"margin_at_risk": _round(unmet * max(flt(unit_margin), 0.0)),
+		# Marge unitaire inconnue (aucune vente sur la période) : non estimable, et non pas nulle.
+		"margin_at_risk": None if unit_margin is None else _round(unmet * max(flt(unit_margin), 0.0)),
 	}
 
 

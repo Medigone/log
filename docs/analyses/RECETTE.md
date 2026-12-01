@@ -67,7 +67,33 @@ cd ~/frappe-bench && for m in test_stock_sellable test_stock_reservation test_it
 cd ~/frappe-bench/apps/log && yarn --cwd Distribution test && yarn --cwd Distribution typecheck
 ```
 
-Attendu : tout passe. Dans l'environnement de développement sans base de données, 33 tests de `test_catalog_ops`, `test_order_entry_ops`, `test_batches`, `test_receipt_ops` et `test_distribution_fulfillment` échouaient déjà avant ces changements, pour une raison d'environnement : base, cache ou modules absents. Ils doivent **passer** sur un vrai site. Un échec en recette est à traiter comme un défaut.
+### Contrôle d'intégration de bout en bout (base réelle, entièrement annulé)
+
+```bash
+cd ~/frappe-bench && bench --site <recette> execute log.tests.integration_stock_sellable.run
+```
+
+Ce contrôle :
+
+- crée un article géré par lots, avec un lot qui se périme en stock, un client, une commande passée par la vraie saisie de commande, des transferts vers le transit et retour, et une livraison ;
+- vérifie 24 règles : stock vendable, réservations (création, modification administrative, réduction, augmentation, changement d'entrepôt), rapport non couvert, entrepôt en quarantaine, Analyses, Pilotage, absence de requête par article ;
+- **annule tout** (rollback). Il refuse de s'exécuter si `allow_tests` n'est pas activé.
+
+Attendu : `24 / 24 contrôles réussis`.
+
+### Résultats de référence (site Frappe 16.62 / ERPNext 16.61 / MariaDB 10.11 monté pour le développement)
+
+- `bench run-tests --app log` : 809 tests, dont 2 échecs **déjà présents sur `develop`**, hors périmètre :
+  - `test_pwa_icons` attend `log/www/client.html`, produit par le build du portail client ;
+  - `test_distribution_departure.test_complete_delivery_stop_throws_on_prepared_note` est une simulation incomplète dans le test.
+- Contrôle d'intégration : 24 / 24.
+- Les 33 tests qui échouent sans base de données (environnement de développement sans site) passent sur un vrai site.
+
+Points constatés sur le site de développement, à connaître en recette :
+
+- ERPNext v16 refuse de **recevoir** un lot déjà périmé (`BatchExpiredError`). Un lot périmé en stock est donc un lot qui s'est périmé après sa réception.
+- Le build du SPA (`yarn build`) doit être lancé depuis `apps/log` **à l'intérieur** du bench : `vite.config.ts` lit `../../../sites/common_site_config.json`.
+- Le bloc « Péremption » de Pilotage valorise les lots au `valuation_rate` de la fiche article (comportement existant). Un article sans valorisation sur sa fiche y apparaît à 0 DZD, même s'il est listé dans « Lots à écouler ».
 
 ## 3. Performances
 

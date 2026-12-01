@@ -62,6 +62,14 @@ describe("OrderLinesTable", () => {
     expect(within(row).getByTestId("order-line-quota-A")).toHaveTextContent("quota 6");
   });
 
+  it("signale la part non vendable du stock (lots périmés)", () => {
+    renderTable([
+      line("A", { qty: 3, available: 2, stock: { actual_qty: 10, sellable_qty: 4, reserved_qty: 2, ordered_qty: 2, net_qty: 2 } }),
+    ]);
+    const figures = within(screen.getByTestId("order-line-A")).getByTestId("stock-figures");
+    expect(figures).toHaveTextContent("Stock 10 (dont 6 non vendables) · Rés. 2 · Cmd 2");
+  });
+
   it("affiche le stock détaillé et l’alerte de stock insuffisant", () => {
     renderTable([
       line("A", { qty: 3, available: 0, stock: { actual_qty: 10, reserved_qty: 10, ordered_qty: 19, net_qty: -9 } }),

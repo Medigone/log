@@ -188,7 +188,7 @@ function PriorityRow({ rank, row, onOpen }: { rank: number; row: ItemAnalyticsRo
           {row.priority?.reason && <p className="mt-0.5 t-meta text-muted-foreground">Pourquoi : {row.priority.reason}</p>}
           <p className="mt-1 text-xs font-medium text-foreground">→ {primaryAction(row)}</p>
         </div>
-        <span className="num shrink-0 text-right text-sm font-semibold">{formatEstimatedMoney(row.impact, main?.estimated)}</span>
+        <span className="num shrink-0 text-right text-sm font-semibold">{main?.margin_known === false ? "Non estimable" : formatEstimatedMoney(row.impact, main?.estimated)}</span>
       </button>
     </li>
   );

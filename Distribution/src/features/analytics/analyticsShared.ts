@@ -170,7 +170,9 @@ export function alertDetail(alert: AnalyticsAlert): string {
     case "expiry":
       return `${amount} probablement invendus avant DLC${alert.horizon_days != null ? ` (première échéance dans ${alert.horizon_days} j)` : ""}`;
     case "low_cover":
-      return `Rupture prévue dans ${formatDays(Number(value) + 1)} · ${amount} de marge menacée (retardée ou perdue)`;
+      return alert.margin_known === false
+        ? `Rupture prévue dans ${formatDays(Number(value) + 1)} · marge menacée non estimable (aucune vente sur la période)`
+        : `Rupture prévue dans ${formatDays(Number(value) + 1)} · ${amount} de marge menacée (retardée ou perdue)`;
     case "overstock":
       return `${formatDays(Number(value))} de stock · ${formatMoney(alert.impact)} en excès`;
     case "discount":

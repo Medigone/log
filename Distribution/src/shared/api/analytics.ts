@@ -41,6 +41,8 @@ export interface AnalyticsAlert {
   /** Délai (jours) avant que le risque se matérialise. */
   horizon_days?: number | null;
   severity?: PriorityTier | null;
+  /** Rupture : faux si la marge menacée n'est pas estimable (aucune vente sur la période). */
+  margin_known?: boolean;
 }
 
 export interface ItemPriority {
@@ -87,7 +89,8 @@ export interface StockoutScenario {
   stockout_days: number;
   unmet_qty: number;
   recovery_date: string | null;
-  margin_at_risk: number;
+  /** null : marge unitaire inconnue (aucune vente sur la période). */
+  margin_at_risk: number | null;
 }
 
 export interface StockoutSimulation {
@@ -203,6 +206,8 @@ export interface ImpactSummaryEntry {
   amount: number;
   estimated_amount: number;
   count: number;
+  /** Alertes dont le montant n'est pas estimable (comptées pour 0). */
+  unknown_count?: number;
   tiers: Record<PriorityTier, number>;
 }
 
