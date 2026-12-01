@@ -24,7 +24,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt
 
-from log.stock_sellable import sellable_stock
+from log.stock_sellable import sellable_from_actual, sellable_stock
 
 RESERVED_FIELD = "custom_qte_reservee"
 CLOSED_ORDER_STATUSES = ("Closed", "Completed", "On Hold", "Cancelled")
@@ -34,8 +34,15 @@ def _has_reservation_field() -> bool:
 	return bool(frappe.db.has_column("Sales Order Item", RESERVED_FIELD))
 
 
-def consumed_qty_by_so_item(so_items) -> dict[str, float]:
-	"""Quantité (unité de stock) sortie du dépôt pour chaque ligne de commande."""
+# Lecture verrouillante (partagée) : voit la dernière version validée, même en REPEATABLE READ.
+CURRENT_READ = " lock in share mode"
+
+
+def consumed_qty_by_so_item(so_items, current=False) -> dict[str, float]:
+	"""Quantité (unité de stock) sortie du dépôt pour chaque ligne de commande.
+
+	`current` : lecture verrouillante (dernière version validée), utilisée sous le verrou de réservation.
+	"""
 	names = sorted({name for name in so_items if name})
 	if not names:
 		return {}
@@ -52,7 +59,7 @@ def consumed_qty_by_so_item(so_items) -> dict[str, float]:
 		where dni.so_detail in %(names)s
 			and ifnull(dn.is_return, 0) = 0
 			and (dn.docstatus = 1 {transferred})
-		group by dni.so_detail
+		group by dni.so_detail{CURRENT_READ if current else ""}
 		""",
 		{"names": names},
 		as_dict=True,
@@ -60,7 +67,7 @@ def consumed_qty_by_so_item(so_items) -> dict[str, float]:
 	return {row.so_detail: flt(row.qty) for row in rows}
 
 
-def _reservation_rows(item_codes, warehouse=None, exclude_order=None):
+def _reservation_rows(item_codes, warehouse=None, exclude_order=None, current=False):
 	codes = sorted({code for code in item_codes if code})
 	if not codes or not _has_reservation_field():
 		return []
@@ -82,17 +89,20 @@ def _reservation_rows(item_codes, warehouse=None, exclude_order=None):
 		select soi.name, soi.parent, soi.item_code, soi.`{RESERVED_FIELD}` as reserved
 		from `tabSales Order Item` soi
 		inner join `tabSales Order` so on so.name = soi.parent
-		where {" and ".join(conditions)}
+		where {" and ".join(conditions)}{CURRENT_READ if current else ""}
 		""",
 		values,
 		as_dict=True,
 	)
 
 
-def open_reservations(item_codes, warehouse=None, exclude_order=None) -> dict[str, float]:
-	"""Réservations encore ouvertes par article (hors commande `exclude_order`)."""
-	rows = _reservation_rows(item_codes, warehouse, exclude_order)
-	consumed = consumed_qty_by_so_item(row.name for row in rows)
+def open_reservations(item_codes, warehouse=None, exclude_order=None, current=False) -> dict[str, float]:
+	"""Réservations encore ouvertes par article (hors commande `exclude_order`).
+
+	`current` : lectures verrouillantes, pour un calcul sous le verrou de réservation (`_lock_stock`).
+	"""
+	rows = _reservation_rows(item_codes, warehouse, exclude_order, current)
+	consumed = consumed_qty_by_so_item((row.name for row in rows), current)
 	totals: dict[str, float] = defaultdict(float)
 	for row in rows:
 		totals[row.item_code] += max(0.0, flt(row.reserved) - consumed.get(row.name, 0.0))
@@ -171,20 +181,30 @@ def actual_stock(item_codes, warehouse) -> dict[str, float]:
 	return {row.item_code: flt(row.actual_qty) for row in rows}
 
 
-def available_stock(item_codes, warehouse, exclude_order=None) -> dict[str, float]:
-	"""Stock vendable − réservations ouvertes des autres commandes, par article."""
+def available_stock(item_codes, warehouse, exclude_order=None, locked_actual=None) -> dict[str, float]:
+	"""Stock vendable − réservations ouvertes des autres commandes, par article.
+
+	`locked_actual` : stock réel lu sous verrou (`_lock_stock`). Le calcul utilise alors des lectures
+	verrouillantes, qui voient la dernière version validée : en REPEATABLE READ (isolation par défaut de
+	MariaDB, non modifiée par Frappe), une lecture ordinaire renverrait l'instantané pris au début de la
+	transaction, sans les réservations validées entre-temps par une autre commande.
+	"""
 	codes = sorted({code for code in item_codes if code})
 	if not codes or not warehouse:
 		return {}
-	sellable = sellable_stock(codes, warehouse)
-	reserved = open_reservations(codes, warehouse, exclude_order)
+	if locked_actual is None:
+		sellable = sellable_stock(codes, warehouse)
+		reserved = open_reservations(codes, warehouse, exclude_order)
+	else:
+		sellable = sellable_from_actual(codes, warehouse, locked_actual)
+		reserved = open_reservations(codes, warehouse, exclude_order, current=True)
 	return {code: sellable.get(code, 0.0) - reserved.get(code, 0.0) for code in codes}
 
 
 def order_open_reservations(order, warehouse, item_codes) -> dict[str, float]:
 	"""Réservation encore ouverte d'une commande enregistrée, par article, pour cet entrepôt.
 
-	Lu en base (état avant la modification en cours) : c'est la part déjà acquise par la commande.
+	Lu en base (dernière version validée, lecture verrouillante) : c'est la part déjà acquise.
 	Un autre article ou un autre entrepôt n'a rien d'acquis : c'est un nouvel engagement.
 	"""
 	codes = sorted({code for code in item_codes if code})
@@ -197,36 +217,40 @@ def order_open_reservations(order, warehouse, item_codes) -> dict[str, float]:
 		inner join `tabSales Order` so on so.name = soi.parent
 		where so.name = %(order)s and so.docstatus < 2 and soi.item_code in %(codes)s
 			and ifnull(soi.`{RESERVED_FIELD}`, 0) > 0
-			and ifnull(nullif(soi.warehouse, ''), so.set_warehouse) = %(warehouse)s
+			and ifnull(nullif(soi.warehouse, ''), so.set_warehouse) = %(warehouse)s{CURRENT_READ}
 		""",
 		{"order": order, "codes": codes, "warehouse": warehouse},
 		as_dict=True,
 	)
-	consumed = consumed_qty_by_so_item(row.name for row in rows)
+	consumed = consumed_qty_by_so_item((row.name for row in rows), current=True)
 	totals: dict[str, float] = defaultdict(float)
 	for row in rows:
 		totals[row.item_code] += max(0.0, flt(row.reserved) - consumed.get(row.name, 0.0))
 	return dict(totals)
 
 
-def _lock_stock(item_codes, warehouse) -> None:
-	"""Verrouille les lignes Bin des articles (ordre stable) jusqu'à la fin de la transaction.
+def _lock_stock(item_codes, warehouse) -> dict[str, float] | None:
+	"""Verrouille les lignes Bin des articles (ordre stable) jusqu'à la fin de la transaction et renvoie
+	leur stock réel, lu par cette même lecture verrouillante (dernière version validée).
 
 	Deux réservations simultanées sur les mêmes articles et le même entrepôt sont ainsi traitées
-	l'une après l'autre : la seconde relit le disponible après la validation de la première.
+	l'une après l'autre : la seconde attend la validation (ou l'annulation) de la première, puis relit
+	stock et réservations à jour. Un article sans Bin n'a pas de ligne à verrouiller : son stock est
+	nul, rien ne peut y être réservé. Renvoie None hors base (tests unitaires).
 	"""
 	codes = sorted({code for code in item_codes if code})
 	if not codes or not warehouse or getattr(frappe.local, "db", None) is None:
-		return
-	frappe.db.sql(
+		return None
+	rows = frappe.db.sql(
 		"""
-		select name from `tabBin`
+		select item_code, actual_qty from `tabBin`
 		where warehouse = %(warehouse)s and item_code in %(codes)s
 		order by item_code
 		for update
 		""",
 		{"warehouse": warehouse, "codes": codes},
 	)
+	return {code: flt(qty) for code, qty in rows or []}
 
 
 def allocate_reservations(lines, warehouse, exclude_order=None, consumed=None, previous=None) -> list[float]:
@@ -244,10 +268,10 @@ def allocate_reservations(lines, warehouse, exclude_order=None, consumed=None, p
 	"""
 	consumed = consumed or {}
 	codes = [line["item_code"] for line in lines]
-	_lock_stock(codes, warehouse)
+	locked_actual = _lock_stock(codes, warehouse)
 	if previous is None:
 		previous = order_open_reservations(exclude_order, warehouse, codes) if exclude_order else {}
-	available = available_stock(codes, warehouse, exclude_order)
+	available = available_stock(codes, warehouse, exclude_order, locked_actual=locked_actual)
 	held = {code: max(flt(qty), 0.0) for code, qty in previous.items()}
 	# Disponible au-delà de ce que la commande détient déjà (peut être négatif après péremption).
 	free = {code: flt(available.get(code)) - held.get(code, 0.0) for code in set(available) | set(held)}

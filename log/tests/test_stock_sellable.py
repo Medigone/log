@@ -210,21 +210,26 @@ class TestReservationRules(unittest.TestCase):
 	def test_stock_rows_are_locked_before_reading_availability(self, _throw):
 		order = []
 		with (
-			patch.object(stock_reservation, "_lock_stock", side_effect=lambda *a: order.append("lock")),
 			patch.object(
-				stock_reservation, "available_stock", side_effect=lambda *a: order.append("read") or {"A": 5}
+				stock_reservation, "_lock_stock", side_effect=lambda *a: order.append("lock") or {"A": 7.0}
+			),
+			patch.object(
+				stock_reservation,
+				"available_stock",
+				side_effect=lambda *a, **k: order.append(("read", k.get("locked_actual"))) or {"A": 5},
 			),
 		):
 			stock_reservation.allocate_reservations(
 				[{"item_code": "A", "qty": 1, "reserved_qty": None}], "Dépôt - CO"
 			)
-		self.assertEqual(order, ["lock", "read"])
+		# Le disponible est calculé avec le stock réel lu par la lecture verrouillante.
+		self.assertEqual(order, ["lock", ("read", {"A": 7.0})])
 
 	def test_two_simultaneous_reservations_cannot_both_take_the_last_units(self, _throw):
 		# Une fois le verrou relâché par la première commande, la seconde relit le disponible restant.
 		stock = {"A": 5}
 
-		def available(*_args):
+		def available(*_args, **_kwargs):
 			return dict(stock)
 
 		with (
@@ -242,12 +247,31 @@ class TestReservationRules(unittest.TestCase):
 
 	def test_lock_query_uses_for_update_in_a_stable_order(self, _throw):
 		db = MagicMock()
+		db.sql.return_value = [("A", 12.0)]
 		with fake_db(db):
-			stock_reservation._lock_stock(["B", "A", "A"], "Dépôt - CO")
+			actual = stock_reservation._lock_stock(["B", "A", "A"], "Dépôt - CO")
 		query, values = db.sql.call_args.args
 		self.assertIn("for update", query)
 		self.assertIn("order by item_code", query)
 		self.assertEqual(values["codes"], ["A", "B"])
+		# Stock lu par la lecture verrouillante ; un article sans Bin n'a pas de stock.
+		self.assertEqual(actual, {"A": 12.0})
+
+	def test_reads_under_the_lock_see_the_latest_committed_reservations(self, _throw):
+		# REPEATABLE READ : sous le verrou, réservations et sorties sont relues en lecture verrouillante.
+		db = MagicMock()
+		db.has_column.return_value = True
+		db.sql.side_effect = [[frappe._dict(name="SOI-1", parent="SO-1", item_code="A", reserved=5)], []]
+		with (
+			fake_db(db),
+			patch.object(stock_sellable, "sellable_warehouses", return_value={"Dépôt - CO"}),
+			patch.object(stock_sellable, "expired_by_warehouse", return_value={}),
+		):
+			db.get_value.return_value = "CO"
+			result = stock_reservation.available_stock(["A"], "Dépôt - CO", "SO-9", locked_actual={"A": 8.0})
+		self.assertEqual(result, {"A": 3.0})
+		queries = [call.args[0] for call in db.sql.call_args_list]
+		self.assertTrue(all("lock in share mode" in query for query in queries), queries)
 
 	def test_order_reservations_are_scoped_to_the_order_item_and_warehouse(self, _throw):
 		db = MagicMock()

@@ -105,6 +105,18 @@ def sellable_stock(item_codes, warehouse, today=None) -> dict[str, float]:
 	return {code: warehouse_sellable(actual.get(code), expired.get((code, warehouse))) for code in codes}
 
 
+def sellable_from_actual(item_codes, warehouse, actual, today=None) -> dict[str, float]:
+	"""Vendable d'un entrepôt à partir d'un stock réel déjà lu (par exemple sous verrou)."""
+	codes = sorted({code for code in item_codes if code})
+	if not codes or not warehouse:
+		return {}
+	company = frappe.db.get_value("Warehouse", warehouse, "company")
+	if not company or warehouse not in sellable_warehouses(company):
+		return dict.fromkeys(codes, 0.0)
+	expired = expired_by_warehouse(company, codes, today)
+	return {code: warehouse_sellable(actual.get(code), expired.get((code, warehouse))) for code in codes}
+
+
 def stock_breakdown(company, item_codes, today=None, batches=None) -> dict[str, dict]:
 	"""Par article, pour la société : physique, véhicules, non commercialisable, périmé et vendable.
 
