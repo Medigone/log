@@ -1,0 +1,144 @@
+{
+ "actions": [],
+ "creation": "2026-12-01 00:00:00",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "section_stock",
+  "seuil_stock_dormant_jours",
+  "seuil_couverture_faible_jours",
+  "column_stock",
+  "seuil_surstock_jours",
+  "delai_reappro_defaut_jours",
+  "section_marges",
+  "seuil_remise_commerciale",
+  "column_marges",
+  "seuil_fiabilite_elevee",
+  "seuil_fiabilite_insuffisante",
+  "section_priorisation",
+  "horizon_urgent_jours",
+  "column_priorisation",
+  "horizon_prioritaire_jours"
+ ],
+ "fields": [
+  {
+   "fieldname": "section_stock",
+   "fieldtype": "Section Break",
+   "label": "Alertes de stock",
+   "description": "Seuils appliqués à la situation actuelle du stock. Le seuil de péremption proche se règle dans Parametres Livraison."
+  },
+  {
+   "fieldname": "seuil_stock_dormant_jours",
+   "fieldtype": "Int",
+   "label": "Stock dormant après (jours sans vente)",
+   "default": "90",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "seuil_couverture_faible_jours",
+   "fieldtype": "Int",
+   "label": "Couverture faible sous (jours)",
+   "default": "7",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "column_stock",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "seuil_surstock_jours",
+   "fieldtype": "Int",
+   "label": "Surstock au-delà de (jours de couverture)",
+   "default": "120",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "delai_reappro_defaut_jours",
+   "fieldtype": "Int",
+   "label": "Délai de réapprovisionnement par défaut (jours)",
+   "default": "7",
+   "non_negative": 1,
+   "description": "Utilisé quand l'article n'a pas de délai d'approvisionnement renseigné."
+  },
+  {
+   "fieldname": "section_marges",
+   "fieldtype": "Section Break",
+   "label": "Remises et fiabilité des coûts"
+  },
+  {
+   "fieldname": "seuil_remise_commerciale",
+   "fieldtype": "Percent",
+   "label": "Remise commerciale importante à partir de",
+   "default": "10"
+  },
+  {
+   "fieldname": "column_marges",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "seuil_fiabilite_elevee",
+   "fieldtype": "Percent",
+   "label": "Fiabilité élevée sous (part du CA au coût estimé)",
+   "default": "5"
+  },
+  {
+   "fieldname": "seuil_fiabilite_insuffisante",
+   "fieldtype": "Percent",
+   "label": "Fiabilité insuffisante à partir de",
+   "default": "20"
+  },
+  {
+   "fieldname": "section_priorisation",
+   "fieldtype": "Section Break",
+   "label": "Priorisation des alertes"
+  },
+  {
+   "fieldname": "horizon_urgent_jours",
+   "fieldtype": "Int",
+   "label": "Urgent : risque attendu sous (jours)",
+   "default": "7",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "column_priorisation",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "horizon_prioritaire_jours",
+   "fieldtype": "Int",
+   "label": "Prioritaire : risque attendu sous (jours)",
+   "default": "30",
+   "non_negative": 1
+  }
+ ],
+ "issingle": 1,
+ "links": [],
+ "modified": "2026-12-01 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Log",
+ "name": "Parametres Analyses",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "print": 1,
+   "read": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "read": 1,
+   "role": "Responsable",
+   "write": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

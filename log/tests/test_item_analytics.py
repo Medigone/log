@@ -1,10 +1,14 @@
+import random
 import unittest
+from datetime import date, timedelta
 from unittest.mock import MagicMock, patch
 
 import frappe
 
 from log.api.distribution import MANAGER_ROLES
 from log.item_analytics_ops import _by_item, _period, get_item_analytics
+from log.services import analytics_decisions as decisions
+from log.services import analytics_settings, stock_position
 from log.services import item_analytics as ia
 
 TODAY = "2026-10-05"
@@ -210,7 +214,7 @@ class TestAlerts(unittest.TestCase):
 		]
 		ia.finalize_items(rows, days=30)
 		opportunities = ia.profit_opportunities(rows)
-		self.assertEqual(opportunities["dormant"], {"amount": 800, "count": 2})
+		self.assertEqual(opportunities["dormant"], {"amount": 800, "count": 2, "category": "tied_capital"})
 		self.assertEqual(ia.totals(rows, days=30)["items_with_alerts"], 2)
 
 
@@ -312,6 +316,135 @@ class TestStockAverage(unittest.TestCase):
 		self.assertEqual(values["days"], 10)
 
 
+def _aggregate_like_sql(movements, from_date, to_date):
+	"""Reproduit l'agrégat SQL de `_stock_movements` sur une liste de (date, qty, value)."""
+	days = ia.period_days(from_date, to_date)
+	start, end = date.fromisoformat(from_date), date.fromisoformat(to_date)
+	result = dict.fromkeys(
+		("value_since", "qty_since", "value_after", "qty_after", "value_weight", "qty_weight"), 0.0
+	)
+	for day, qty, value in movements:
+		if day < start:
+			continue
+		weight = ia.movement_weight(day, start, days)
+		result["value_since"] += value
+		result["qty_since"] += qty
+		result["value_weight"] += value * weight
+		result["qty_weight"] += qty * weight
+		if day > end:
+			result["value_after"] += value
+			result["qty_after"] += qty
+	return result
+
+
+def _daily_balances(movements, from_date, to_date):
+	"""Référence : solde fin de journée recalculé jour par jour depuis tout l'historique."""
+	start, end = date.fromisoformat(from_date), date.fromisoformat(to_date)
+	values, qtys, day = [], [], start
+	while day <= end:
+		values.append(sum(value for when, _qty, value in movements if when <= day))
+		qtys.append(sum(qty for when, qty, _value in movements if when <= day))
+		day += timedelta(days=1)
+	return values, qtys
+
+
+class TestStockAverageReconstruction(unittest.TestCase):
+	"""La reconstruction à rebours doit égaler la moyenne des soldes quotidiens, quel que soit l'historique."""
+
+	def check(self, movements, from_date, to_date):
+		current = {
+			"qty": sum(qty for _d, qty, _v in movements),
+			"value": sum(value for _d, _q, value in movements),
+		}
+		result = ia.stock_average(
+			current,
+			_aggregate_like_sql(movements, from_date, to_date),
+			days=ia.period_days(from_date, to_date),
+		)
+		values, qtys = _daily_balances(movements, from_date, to_date)
+		self.assertTrue(result["stock_history_available"])
+		self.assertAlmostEqual(result["average_stock_value"], round(sum(values) / len(values), 2), places=2)
+		self.assertAlmostEqual(result["average_stock_qty"], round(sum(qtys) / len(qtys), 3), places=3)
+		self.assertAlmostEqual(result["closing_stock_value"], round(values[-1], 2), places=2)
+		before = sum(v for d, _q, v in movements if d < date.fromisoformat(from_date))
+		self.assertAlmostEqual(result["opening_stock_value"], round(before, 2), places=2)
+
+	def test_random_histories_match_daily_simulation(self):
+		rng = random.Random(20261201)
+		today = date(2026, 12, 1)
+		checked = 0
+		for _case in range(300):
+			days = rng.choice([1, 7, 30, 90, 365])
+			end = today - timedelta(days=rng.choice([0, 0, 1, 15, 200]))
+			start = end - timedelta(days=days - 1)
+			movements, stock_qty, unit = [], 0.0, rng.uniform(10, 200)
+			# Historique daté de 400 jours avant le début jusqu'à aujourd'hui, dans le désordre de saisie
+			# (les mouvements antidatés n'ont pas d'effet particulier : seule la date de comptabilisation compte).
+			for _ in range(rng.randint(0, 25)):
+				day = start - timedelta(days=400) + timedelta(days=rng.randint(0, (today - start).days + 400))
+				kind = rng.choice(["in", "out", "transfer", "revalue"])
+				if kind == "in":
+					qty = rng.randint(1, 50)
+					movements.append((day, qty, qty * unit))
+					stock_qty += qty
+				elif kind == "out" and stock_qty > 0:
+					qty = rng.randint(1, int(stock_qty))
+					movements.append((day, -qty, -qty * unit))
+					stock_qty -= qty
+				elif kind == "transfer":
+					# Sortie d'un dépôt, entrée dans un autre dépôt de la société, même jour : net nul.
+					movements += [(day, -5, -5 * unit), (day, 5, 5 * unit)]
+				else:
+					# Revalorisation (réconciliation, frais d'approche) : valeur sans quantité.
+					movements.append((day, 0, rng.uniform(0, 300)))
+			movements.sort(key=lambda movement: movement[0])
+			# On ne compare que des historiques sans solde fin de journée négatif (stock négatif interdit).
+			if self.never_negative(movements):
+				checked += 1
+				self.check(movements, str(start), str(end))
+		self.assertGreater(checked, 100)
+
+	@staticmethod
+	def never_negative(movements):
+		balances: dict = {}
+		for day, qty, value in movements:
+			balance = balances.setdefault(day, [0.0, 0.0])
+			balance[0] += qty
+			balance[1] += value
+		qty_total = value_total = 0.0
+		for day in sorted(balances):
+			qty_total += balances[day][0]
+			value_total += balances[day][1]
+			if qty_total < -1e-9 or value_total < -1e-6:
+				return False
+		return True
+
+	def test_movement_after_the_period_is_removed_from_every_day(self):
+		# Période 01-10/09 sans mouvement, réception de 1 000 le 20/09 : la moyenne de la période est 0.
+		self.check([(date(2026, 9, 20), 10, 1000)], "2026-09-01", "2026-09-10")
+
+	def test_first_and_last_day_weights(self):
+		self.assertEqual(ia.movement_weight("2026-09-01", "2026-09-01", 10), 0)
+		self.assertEqual(ia.movement_weight("2026-09-10", "2026-09-01", 10), 9)
+		self.assertEqual(ia.movement_weight("2026-09-11", "2026-09-01", 10), 10)
+		self.assertEqual(ia.movement_weight("2027-01-01", "2026-09-01", 10), 10)
+		# Entrée le dernier jour : comptée dans la valeur fin de journée de ce jour uniquement (1/10).
+		self.check([(date(2026, 9, 10), 1, 100)], "2026-09-01", "2026-09-10")
+
+	def test_negative_quantity_reconstruction_is_unavailable(self):
+		# Valeur cohérente mais quantité d'ouverture négative (stock négatif ou écart Bin / grand livre).
+		result = ia.stock_average({"qty": 0, "value": 0}, {"qty_since": 5, "value_since": 0}, days=30)
+		self.assertFalse(result["stock_history_available"])
+		self.assertEqual(result["stock_history_issue"], "negative_reconstruction")
+
+	def test_rounding_noise_is_tolerated(self):
+		result = ia.stock_average(
+			{"qty": 10, "value": 1000}, {"value_since": 1000.4, "qty_since": 10}, days=30
+		)
+		self.assertTrue(result["stock_history_available"])
+		self.assertEqual(result["opening_stock_value"], 0)
+
+
 class TestCostQuality(unittest.TestCase):
 	def test_historical_costs(self):
 		quality = ia.cost_quality({"lines": 3, "unknown_lines": 0, "gross_revenue": 900}, 10)
@@ -320,13 +453,36 @@ class TestCostQuality(unittest.TestCase):
 
 	def test_partially_estimated_costs(self):
 		quality = ia.cost_quality(
-			{"lines": 4, "unknown_lines": 1, "unknown_qty": 2, "gross_revenue": 1000, "unknown_revenue": 200},
+			{"lines": 4, "unknown_lines": 1, "unknown_qty": 2, "gross_revenue": 1000, "unknown_revenue": 100},
 			30,
 		)
-		self.assertEqual(quality["cost_status"], "partial")
-		self.assertEqual(quality["cost_estimated_share"], 0.2)
+		self.assertEqual(quality["cost_status"], "moderate")
+		self.assertEqual(quality["cost_estimated_share"], 0.1)
 		self.assertEqual(quality["cost_estimated_amount"], 60)
-		self.assertEqual(quality["cost_coverage"], 0.8)
+		self.assertEqual(quality["cost_coverage"], 0.9)
+
+	def test_reliability_thresholds(self):
+		def status(share, source="stock", rate=10):
+			return ia.cost_status(4, 1, share, rate, fallback_source=source)
+
+		self.assertEqual(ia.cost_status(4, 0, 0, 10), "historical")
+		self.assertEqual(status(0.01), "high")
+		self.assertEqual(status(0.0499), "high")
+		self.assertEqual(status(0.05), "moderate")
+		self.assertEqual(status(0.1999), "moderate")
+		self.assertEqual(status(0.20), "insufficient")
+		# Pas de coût de substitution fiable : insuffisant quel que soit le pourcentage.
+		self.assertEqual(status(0.001, source=None, rate=0), "insufficient")
+		# Substitut issu du seul tarif d'achat : jamais mieux que « modérée ».
+		self.assertEqual(status(0.01, source="buying_price"), "moderate")
+		# Seuils paramétrables.
+		self.assertEqual(ia.cost_status(4, 1, 0.08, 10, high_share=0.1, insufficient_share=0.3), "high")
+
+	def test_fallback_source(self):
+		self.assertEqual(ia.unit_cost_with_source(10, 500, 40, 30), (50, "stock"))
+		self.assertEqual(ia.unit_cost_with_source(0, 0, 40, 30), (40, "valuation"))
+		self.assertEqual(ia.unit_cost_with_source(0, 0, 0, 30), (30, "buying_price"))
+		self.assertEqual(ia.unit_cost_with_source(0, 0, 0, 0), (0, None))
 
 	def test_insufficient_data(self):
 		mostly = {
@@ -385,7 +541,7 @@ class TestCostQuality(unittest.TestCase):
 		self.assertNotIn("negative_margin", codes)
 		self.assertIn("estimated_cost", codes)
 
-	def test_partial_margin_loss_alert_is_flagged_estimated(self):
+	def test_estimated_margin_loss_alert_is_never_certain(self):
 		sales = {
 			"qty": 10,
 			"revenue": 800,
@@ -398,7 +554,16 @@ class TestCostQuality(unittest.TestCase):
 		}
 		row = _metrics(sales, valuation_rate=100, last_sale=TODAY)
 		alert = next(a for a in ia.item_alerts(row, days=30) if a["code"] == "negative_margin")
+		self.assertEqual(row["cost_status"], "moderate")
 		self.assertTrue(alert["estimated"])
+		self.assertEqual(alert["basis"], "estimated")
+		self.assertEqual(alert["confidence"], "medium")
+		historical = _metrics(
+			{**sales, "unknown_qty": 0, "unknown_lines": 0, "unknown_revenue": 0}, last_sale=TODAY
+		)
+		certain = next(a for a in ia.item_alerts(historical, days=30) if a["code"] == "negative_margin")
+		self.assertFalse(certain["estimated"])
+		self.assertEqual(certain["confidence"], "high")
 
 
 class TestDiscounts(unittest.TestCase):
@@ -475,7 +640,7 @@ class TestTotals(unittest.TestCase):
 				50,
 				0,
 				gross_revenue=100,
-				cost_estimated_revenue=100,
+				cost_estimated_revenue=50,
 				cost_estimated_lines=2,
 				cost_estimated_amount=50,
 				cost_estimated=True,
@@ -483,10 +648,10 @@ class TestTotals(unittest.TestCase):
 			),
 		]
 		quality = ia.totals(rows, days=30)["cost_quality"]
-		self.assertEqual(quality["estimated_share"], 0.2)
+		self.assertEqual(quality["estimated_share"], 0.1)
 		self.assertEqual(quality["estimated_lines"], 2)
 		self.assertEqual(quality["estimated_amount"], 50)
-		self.assertEqual(quality["status"], "partial")
+		self.assertEqual(quality["status"], "moderate")
 		self.assertEqual(quality["insufficient_items"], 1)
 
 
@@ -509,6 +674,10 @@ def _sales_row(item_code, customer, **values):
 
 
 class TestItemAnalyticsEndpoint(unittest.TestCase):
+	@property
+	def positions(self):
+		return {"A": stock_position.position(20, 0, 0, 0, 0)}
+
 	def _call(self, customer=None):
 		sales = [
 			_sales_row("A", "C1", qty=10, revenue=1000, gross_revenue=1000, known_cost=600),
@@ -521,7 +690,13 @@ class TestItemAnalyticsEndpoint(unittest.TestCase):
 			patch("log.item_analytics_ops._default_company", return_value="CO"),
 			patch("log.item_analytics_ops._sales_rows", side_effect=lambda *a, **k: list(sales)),
 			patch("log.item_analytics_ops._stock", return_value={"A": {"qty": 20, "value": 1200}}),
-			patch("log.item_analytics_ops._expiring", return_value={}),
+			patch(
+				"log.item_analytics_ops._current_situation",
+				return_value={"positions": self.positions, "batches": {}, "purchase_orders": {}},
+			) as read_situation,
+			patch(
+				"log.services.analytics_settings.get_settings", return_value=analytics_settings.resolve({})
+			),
 			patch("log.item_analytics_ops._stock_movements", return_value=movements) as read_movements,
 			patch("log.item_analytics_ops._items", return_value=items),
 			patch("log.item_analytics_ops._price_by_item", return_value={}),
@@ -537,6 +712,7 @@ class TestItemAnalyticsEndpoint(unittest.TestCase):
 			patch("log.item_analytics_ops.nowdate", return_value=TODAY),
 		):
 			result = get_item_analytics("2026-09-01", "2026-09-30", customer=customer)
+		self.read_situation = read_situation
 		return result, read_movements
 
 	def test_all_customers_uses_average_stock(self):
@@ -560,3 +736,375 @@ class TestItemAnalyticsEndpoint(unittest.TestCase):
 		self.assertEqual(row["stock_value"], 1200)
 		self.assertIsNone(result["totals"]["gmroi"])
 		self.assertEqual([a["code"] for a in row["alerts"]], [])
+
+
+class TestEndpointScope(TestItemAnalyticsEndpoint):
+	def test_customer_scope_skips_current_stock_situation(self):
+		self._call(customer="C1")
+		self.read_situation.assert_not_called()
+
+
+class TestAnalyticsSettings(unittest.TestCase):
+	def test_defaults_and_stored_values(self):
+		defaults = analytics_settings.resolve({})
+		self.assertEqual(defaults["seuil_stock_dormant_jours"], 90)
+		self.assertEqual(defaults["seuil_fiabilite_elevee"], 5)
+		self.assertEqual(defaults["seuil_fiabilite_insuffisante"], 20)
+		stored = analytics_settings.resolve({"seuil_surstock_jours": "150", "seuil_remise_commerciale": ""})
+		self.assertEqual(stored["seuil_surstock_jours"], 150)
+		self.assertEqual(stored["seuil_remise_commerciale"], 10)
+		self.assertEqual(
+			analytics_settings.resolve({"seuil_surstock_jours": 999999})["seuil_surstock_jours"], 3650
+		)
+
+	def test_engine_thresholds_convert_percentages(self):
+		engine = analytics_settings.engine_thresholds(analytics_settings.resolve({}))
+		self.assertEqual(engine["discount_rate"], 0.1)
+		self.assertEqual(engine["cost_high_share"], 0.05)
+		self.assertEqual(engine["cost_insufficient_share"], 0.2)
+		self.assertEqual(engine["low_cover_days"], 7)
+
+	@patch("log.services.analytics_settings.frappe.throw", side_effect=_raise_throw)
+	def test_validation(self, _throw):
+		analytics_settings.validate(analytics_settings.resolve({}))
+		with self.assertRaises(Exception) as raised:
+			analytics_settings.validate(
+				analytics_settings.resolve({"seuil_fiabilite_elevee": 25}, clamp=False)
+			)
+		self.assertIn("fiabilité élevée", str(raised.exception))
+		with self.assertRaises(Exception):
+			analytics_settings.validate(
+				analytics_settings.resolve({"seuil_couverture_faible_jours": 200}, clamp=False)
+			)
+		with self.assertRaises(Exception):
+			analytics_settings.validate({"seuil_remise_commerciale": 150})
+
+	def test_expiry_threshold_is_not_duplicated(self):
+		self.assertNotIn("seuil_dlc_proche_jours", analytics_settings.FIELDS)
+
+
+class TestStockPosition(unittest.TestCase):
+	def test_available_definitions(self):
+		# 100 au total dont 20 en véhicule, 5 périmés au dépôt, 30 réservés, 50 en commande.
+		position = stock_position.position(100, 20, 30, 50, 5)
+		self.assertEqual(position["depot_qty"], 80)
+		self.assertEqual(position["available_qty"], 45)
+		# Les réservations font partie des commandes : max(50, 30), jamais 50 + 30.
+		self.assertEqual(position["net_available_qty"], 25)
+
+	def test_reservations_above_orders_are_not_lost(self):
+		self.assertEqual(stock_position.position(10, 0, 8, 3, 0)["net_available_qty"], 2)
+
+	def test_positions_split_vehicles_and_expired_depot_batches(self):
+		bins = [
+			frappe._dict(item_code="A", warehouse="Dépôt", actual_qty=50),
+			frappe._dict(item_code="A", warehouse="Camion 1", actual_qty=10),
+		]
+		batches = [
+			{"item_code": "A", "warehouse": "Dépôt", "qty": 4, "expiry_date": "2026-09-01", "batch_no": "L1"},
+			{
+				"item_code": "A",
+				"warehouse": "Camion 1",
+				"qty": 2,
+				"expiry_date": "2026-09-01",
+				"batch_no": "L1",
+			},
+			{"item_code": "A", "warehouse": "Dépôt", "qty": 9, "expiry_date": "2027-01-01", "batch_no": "L2"},
+		]
+		with (
+			patch.object(
+				stock_position, "company_warehouses", return_value=(["Dépôt", "Camion 1"], {"Dépôt"})
+			),
+			patch.object(stock_position, "_bins", return_value=bins),
+			patch.object(stock_position, "open_reservations", return_value={"A": 6}),
+			patch.object(
+				stock_position, "_open_ordered", return_value={("A", "Dépôt"): 8, ("A", "Camion 1"): 3}
+			),
+		):
+			result = stock_position.stock_positions("CO", ["A"], TODAY, batches=batches)["A"]
+		self.assertEqual(result["physical_qty"], 60)
+		self.assertEqual(result["vehicle_qty"], 10)
+		self.assertEqual(result["expired_qty"], 4)
+		self.assertEqual(result["open_order_qty"], 8)
+		self.assertEqual(result["available_qty"], 50 - 4 - 6)
+		self.assertEqual(result["net_available_qty"], 50 - 4 - 8)
+
+	def test_batch_balances_are_scoped_to_the_company_and_merge_sources(self):
+		db = MagicMock()
+		db.sql.side_effect = [
+			[frappe._dict(item_code="A", batch_no="L1", warehouse="Dépôt", qty=5, expiry_date="2027-01-01")],
+			[
+				frappe._dict(
+					item_code="A", batch_no="L1", warehouse="Dépôt", qty=2, expiry_date="2027-01-01"
+				),
+				frappe._dict(
+					item_code="A", batch_no="L0", warehouse="Dépôt", qty=1, expiry_date="2026-12-01"
+				),
+			],
+		]
+		with patch.object(frappe.local, "db", db, create=True):
+			rows = stock_position.batch_balances("CO", ["A"])
+		for call in db.sql.call_args_list:
+			self.assertIn("sle.company = %(company)s", call.args[0])
+			self.assertIn("is_cancelled = 0", call.args[0])
+		self.assertEqual({(r["batch_no"], r["qty"]) for r in rows}, {("L1", 7), ("L0", 1)})
+
+
+def _lot(batch, qty, expiry):
+	return {"batch_no": batch, "warehouse": "Dépôt", "qty": qty, "expiry_date": expiry}
+
+
+class TestFefoExpiryRisk(unittest.TestCase):
+	def test_batch_sold_before_expiry_is_not_at_risk(self):
+		risk = decisions.fefo_expiry_risk(
+			[_lot("L1", 30, "2026-11-04")], daily_qty=2, today=TODAY, unit_cost=10
+		)
+		self.assertEqual(risk["at_risk_qty"], 0)
+
+	def test_slow_sales_leave_part_of_the_batch_at_risk(self):
+		# 30 j avant DLC à 0,5/j : 15 vendus, 15 à risque.
+		risk = decisions.fefo_expiry_risk(
+			[_lot("L1", 30, "2026-11-04")], daily_qty=0.5, today=TODAY, unit_cost=10
+		)
+		self.assertEqual(risk["at_risk_qty"], 15)
+		self.assertEqual(risk["at_risk_value"], 150)
+		self.assertEqual(risk["risk_days"], 30)
+
+	def test_fefo_order_consumes_short_batches_first(self):
+		# L1 (10 j) puis L2 (40 j), 1/j : L1 écoulé en 10 j, L2 dispose de 30 j pour 50 unités -> 20 à risque.
+		lots = [_lot("L2", 50, "2026-11-14"), _lot("L1", 10, "2026-10-15")]
+		risk = decisions.fefo_expiry_risk(lots, daily_qty=1, today=TODAY, unit_cost=1)
+		self.assertEqual(risk["at_risk_qty"], 20)
+		self.assertEqual(
+			[(b["batch_no"], b["at_risk_qty"]) for b in risk["batches"]], [("L1", 0), ("L2", 20)]
+		)
+
+	def test_unsold_short_batch_delays_the_next_one(self):
+		# L1 expire à 10 j avec un reste : les ventes passent à L2 à partir du jour 10 seulement.
+		lots = [_lot("L1", 30, "2026-10-15"), _lot("L2", 20, "2026-10-25")]
+		risk = decisions.fefo_expiry_risk(lots, daily_qty=1, today=TODAY, unit_cost=1)
+		self.assertEqual([b["at_risk_qty"] for b in risk["batches"]], [20, 10])
+
+	def test_reserved_quantities_leave_first(self):
+		risk = decisions.fefo_expiry_risk(
+			[_lot("L1", 30, "2026-11-04")], daily_qty=0.5, today=TODAY, committed_qty=20, unit_cost=1
+		)
+		self.assertEqual(risk["at_risk_qty"], 0)
+
+	def test_expired_batches_are_separate_from_future_risk(self):
+		lots = [_lot("OLD", 8, "2026-10-01"), _lot("L1", 30, "2026-11-04")]
+		risk = decisions.fefo_expiry_risk(lots, daily_qty=1, today=TODAY, unit_cost=5)
+		self.assertEqual(risk["expired_qty"], 8)
+		self.assertEqual(risk["expired_value"], 40)
+		self.assertEqual(risk["at_risk_qty"], 0)
+
+	def test_batches_beyond_the_horizon_are_not_evaluated(self):
+		lots = [_lot("L1", 5, "2026-10-25"), _lot("L2", 50, "2028-01-01")]
+		risk = decisions.fefo_expiry_risk(lots, daily_qty=0, today=TODAY, unit_cost=1, horizon_days=180)
+		self.assertEqual(risk["at_risk_qty"], 5)
+		self.assertFalse(risk["batches"][1]["evaluated"])
+
+	def test_no_sales_means_whole_batch_at_risk(self):
+		risk = decisions.fefo_expiry_risk(
+			[_lot("L1", 12, "2027-02-01")], daily_qty=0, today=TODAY, unit_cost=1
+		)
+		self.assertEqual(risk["at_risk_qty"], 12)
+
+	def test_batch_valid_on_its_expiry_day_is_not_expired(self):
+		risk = decisions.fefo_expiry_risk([_lot("L1", 1, TODAY)], daily_qty=0, today=TODAY, unit_cost=1)
+		self.assertEqual(risk["expired_qty"], 0)
+		self.assertEqual(risk["at_risk_qty"], 1)
+
+
+class TestStockoutRisk(unittest.TestCase):
+	def risk(self, **kwargs):
+		values = {
+			"net_available": 10,
+			"daily_qty": 2,
+			"daily_margin": 100,
+			"lead_time_days": 7,
+			"incoming_qty": 0,
+			"low_cover_days": 7,
+		}
+		return decisions.stockout_risk(**{**values, **kwargs})
+
+	def test_imminent_stockout_values_only_the_probable_shortage(self):
+		risk = self.risk()
+		self.assertEqual(risk["cover_days"], 5)
+		self.assertEqual(risk["shortage_days"], 2)
+		# 2 jours de rupture x 100 DA/j : pas la marge mensuelle.
+		self.assertEqual(risk["margin_at_risk"], 200)
+
+	def test_incoming_purchase_order_covers_the_lead_time(self):
+		risk = self.risk(net_available=20, incoming_qty=10, lead_time_days=10)
+		self.assertIsNone(risk)
+
+	def test_long_lead_time_triggers_a_reorder_alert(self):
+		risk = self.risk(net_available=40, lead_time_days=30)
+		self.assertEqual(risk["cover_days"], 20)
+		self.assertEqual(risk["shortage_days"], 10)
+
+	def test_no_sales_no_stockout(self):
+		self.assertIsNone(self.risk(daily_qty=0))
+
+	def test_negative_margin_is_not_a_margin_at_risk(self):
+		self.assertEqual(self.risk(daily_margin=-50)["margin_at_risk"], 0)
+
+	def test_incoming_within_lead_time(self):
+		orders = [
+			{"qty": 5, "expected_date": "2026-10-08"},
+			{"qty": 7, "expected_date": "2026-12-01"},
+			{"qty": 3, "expected_date": None},
+		]
+		self.assertEqual(decisions.incoming_within(orders, TODAY, 7), 8)
+
+
+def _row_with_situation(**overrides):
+	row = _metrics(
+		overrides.pop("sales", None),
+		overrides.pop("stock", {"qty": 100, "value": 10000}),
+		last_sale=overrides.pop("last_sale", "2026-05-01"),
+		position=overrides.pop("position", stock_position.position(100, 0, 0, 0, 0)),
+		batches=overrides.pop("batches", None),
+		purchase_orders=overrides.pop("purchase_orders", None),
+		**overrides,
+	)
+	return row
+
+
+class TestImpactCategories(unittest.TestCase):
+	def test_dormant_stock_excludes_capital_already_at_risk(self):
+		# 100 unités à 100 DA, aucune vente depuis mai, 30 unités d'un lot qui expire dans 20 j.
+		row = _row_with_situation(batches=[_lot("L1", 30, "2026-10-25"), _lot("L2", 70, "2027-06-01")])
+		alerts = {a["code"]: a for a in ia.item_alerts(row, days=30)}
+		# Seul le lot dans l'horizon de projection (180 j) est évalué : L2 (juin 2027) ne l'est pas.
+		self.assertEqual(alerts["expiry"]["impact_amount"], 3000)
+		self.assertEqual(alerts["expiry"]["impact_category"], "capital_at_risk")
+		self.assertEqual(alerts["dormant"]["impact_category"], "tied_capital")
+		self.assertEqual(alerts["dormant"]["impact_amount"], 7000)
+		impacts = decisions.item_impacts(list(alerts.values()))
+		self.assertEqual(impacts["tied_capital"] + impacts["capital_at_risk"], 10000)
+
+	def test_expired_and_future_risk_are_distinct_alerts(self):
+		row = _row_with_situation(
+			sales={"qty": 30, "revenue": 4500, "known_cost": 3000, "lines": 3, "gross_revenue": 4500},
+			last_sale=TODAY,
+			batches=[_lot("OLD", 10, "2026-09-30"), _lot("L1", 90, "2026-11-04")],
+		)
+		alerts = {a["code"]: a for a in ia.item_alerts(row, days=30)}
+		self.assertEqual(alerts["expired"]["impact_amount"], 1000)
+		self.assertEqual(alerts["expired"]["severity"], "urgent")
+		# 1 vente/j pendant 30 j sur 90 : 60 à risque.
+		self.assertEqual(alerts["expiry"]["impact_amount"], 6000)
+		self.assertTrue(alerts["expiry"]["estimated"])
+
+	def test_overstock_excess_excludes_capital_at_risk(self):
+		row = _row_with_situation(
+			sales={"qty": 10, "revenue": 1500, "known_cost": 1000, "lines": 1, "gross_revenue": 1500},
+			last_sale=TODAY,
+			batches=[_lot("L1", 20, "2026-10-20")],
+		)
+		alerts = {a["code"]: a for a in ia.item_alerts(row, days=30)}
+		# Couverture 300 j > 120 : excédent 10 000 x (1 - 120/300) = 6 000, moins ~1 950 menacés.
+		self.assertAlmostEqual(
+			alerts["overstock"]["impact_amount"], round(6000 - alerts["expiry"]["impact_amount"], 2), places=2
+		)
+
+	def test_stockout_uses_net_available_and_purchase_orders(self):
+		sales = {"qty": 60, "revenue": 9000, "known_cost": 6000, "lines": 5, "gross_revenue": 9000}
+		row = _row_with_situation(
+			sales=sales,
+			stock={"qty": 30, "value": 3000},
+			last_sale=TODAY,
+			position=stock_position.position(30, 0, 10, 20, 0),
+		)
+		alert = next(a for a in ia.item_alerts(row, days=30) if a["code"] == "low_cover")
+		# Disponible net 10, 2/j : 5 j de couverture ; délai par défaut 7 j -> 2 j x 100 DA de marge/j.
+		self.assertEqual(alert["value"], 5)
+		self.assertEqual(alert["impact_amount"], 200)
+		self.assertEqual(alert["impact_category"], "future_margin")
+		self.assertEqual(alert["severity"], "urgent")
+		self.assertEqual(alert["confidence"], "medium")
+		covered = _row_with_situation(
+			sales=sales,
+			stock={"qty": 30, "value": 3000},
+			last_sale=TODAY,
+			position=stock_position.position(30, 0, 10, 20, 0),
+			purchase_orders=[{"qty": 50, "expected_date": "2026-10-07"}],
+		)
+		alert = next(a for a in ia.item_alerts(covered, days=30) if a["code"] == "low_cover")
+		self.assertEqual(alert["impact_amount"], 0)
+
+	def test_impact_summary_keeps_categories_apart(self):
+		rows = [
+			_row_with_situation(batches=[_lot("L1", 30, "2026-10-25")]),
+			_metrics({"qty": 10, "revenue": 800, "known_cost": 1000, "lines": 2, "gross_revenue": 800}),
+		]
+		ia.finalize_items(rows, days=30)
+		summary = ia.impact_summary(rows)
+		self.assertEqual(set(summary), set(decisions.IMPACT_CATEGORIES))
+		self.assertEqual(summary["realized_loss"]["amount"], 200)
+		self.assertEqual(summary["capital_at_risk"]["amount"], 3000)
+		self.assertEqual(summary["capital_at_risk"]["estimated_amount"], 3000)
+		self.assertEqual(summary["tied_capital"]["amount"], 7000)
+		self.assertNotIn("total", summary)
+
+
+class TestPriorities(unittest.TestCase):
+	def test_urgent_risk_ranks_before_larger_tied_capital(self):
+		big_dormant = _row_with_situation(
+			stock={"qty": 1000, "value": 900000}, position=stock_position.position(1000, 0, 0, 0, 0)
+		)
+		expired = _row_with_situation(
+			stock={"qty": 10, "value": 500},
+			last_sale=TODAY,
+			sales={"qty": 30, "revenue": 900, "known_cost": 600, "lines": 1, "gross_revenue": 900},
+			position=stock_position.position(10, 0, 0, 0, 0),
+			batches=[_lot("OLD", 5, "2026-09-01")],
+		)
+		rows = [big_dormant, expired]
+		ia.finalize_items(rows, days=30)
+		ranked = sorted(rows, key=lambda row: row["priority"]["rank"])
+		self.assertIs(ranked[0], expired)
+		self.assertEqual(expired["priority"]["tier"], "urgent")
+		self.assertIn("lots périmés", expired["priority"]["reason"])
+		self.assertEqual(big_dormant["priority"]["tier"], "planned")
+		# L'impact de l'article est celui de l'alerte prioritaire, pas une somme.
+		self.assertEqual(expired["impact"], expired["priority"]["amount"])
+
+	def test_low_confidence_ranks_after_reliable_alerts_of_the_same_tier(self):
+		reliable = decisions.make_alert("dormant", tone="danger", amount=100, confidence="high")
+		weak = decisions.make_alert("overstock", tone="warning", amount=5000, confidence="low")
+		self.assertLess(decisions.priority_key(reliable), decisions.priority_key(weak))
+
+	def test_tiers_follow_horizons(self):
+		tier = decisions.tier_for
+		self.assertEqual(tier("expiry", 5, urgent_days=7, priority_days=30), "urgent")
+		self.assertEqual(tier("expiry", 20, urgent_days=7, priority_days=30), "priority")
+		self.assertEqual(tier("expiry", 90, urgent_days=7, priority_days=30), "planned")
+		self.assertEqual(tier("negative_margin", None, urgent_days=7, priority_days=30), "priority")
+		self.assertEqual(tier("dormant", None, urgent_days=7, priority_days=30), "planned")
+
+
+class TestPilotageExpiryScope(unittest.TestCase):
+	def test_pilotage_reads_company_batches_not_global_batch_qty(self):
+		from log import pilotage_ops
+
+		balances = [
+			{"item_code": "A", "batch_no": "L1", "warehouse": "Dépôt", "qty": 4, "expiry_date": "2026-10-20"},
+			{"item_code": "A", "batch_no": "L2", "warehouse": "Dépôt", "qty": 9, "expiry_date": "2027-06-01"},
+		]
+		with (
+			patch.object(pilotage_ops, "_default_company", return_value="CO"),
+			patch.object(stock_position, "items_with_expiring_batches", return_value={"A"}),
+			patch.object(stock_position, "batch_balances", return_value=balances) as read,
+			patch.object(
+				pilotage_ops.frappe,
+				"get_all",
+				return_value=[frappe._dict(name="A", item_name="Article A", valuation_rate=10)],
+			),
+		):
+			result = pilotage_ops._expiry(TODAY)
+		read.assert_called_once_with("CO", {"A"})
+		self.assertEqual(result["buckets"]["d30"], 40)
+		self.assertEqual(sum(result["buckets"].values()), 40)

@@ -17,6 +17,7 @@ from frappe.utils import add_days, add_months, cint, cstr, flt, getdate, nowdate
 from log.api.distribution import MANAGER_ROLES, _payload, _require
 from log.receipt_ops import _default_company
 from log.services import pilotage as pl
+from log.services import stock_position as sp
 
 DEFAULT_DAYS = 30
 EXPIRY_HORIZON_DAYS = 90
@@ -403,16 +404,36 @@ def get_delivery_performance(from_date=None, to_date=None):
 
 
 def _expiry(today) -> dict:
-	batches = frappe.db.sql(
-		"""
-		select b.item, i.item_name, b.batch_qty as qty, b.expiry_date,
-			b.batch_qty * ifnull(nullif(i.valuation_rate, 0), 0) as value
-		from `tabBatch` b join `tabItem` i on i.name = b.item
-		where b.disabled = 0 and b.batch_qty > 0 and b.expiry_date is not null and b.expiry_date <= %s
-		""",
-		add_days(today, EXPIRY_HORIZON_DAYS),
-		as_dict=True,
+	"""Lots de la société (dépôts et véhicules) expirant sous l'horizon, valorisés au coût article.
+
+	Quantités par entrepôt de la société (Stock Ledger), comme Analyses : `Batch.batch_qty` est global.
+	"""
+	company = _default_company()
+	candidates = sp.items_with_expiring_batches(add_days(today, EXPIRY_HORIZON_DAYS))
+	limit = getdate(add_days(today, EXPIRY_HORIZON_DAYS))
+	balances = [row for row in sp.batch_balances(company, candidates) if getdate(row["expiry_date"]) <= limit]
+	items = (
+		{
+			row.name: row
+			for row in frappe.get_all(
+				"Item",
+				filters={"name": ["in", sorted({row["item_code"] for row in balances})]},
+				fields=["name", "item_name", "valuation_rate"],
+			)
+		}
+		if balances
+		else {}
 	)
+	batches = [
+		{
+			"item": row["item_code"],
+			"item_name": (items.get(row["item_code"]) or {}).get("item_name"),
+			"qty": row["qty"],
+			"expiry_date": row["expiry_date"],
+			"value": row["qty"] * flt((items.get(row["item_code"]) or {}).get("valuation_rate")),
+		}
+		for row in balances
+	]
 	return pl.expiry_exposure(batches, today)
 
 

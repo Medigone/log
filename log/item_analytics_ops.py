@@ -20,10 +20,13 @@ from frappe.utils import add_days, cint, cstr, flt, getdate, now_datetime, nowda
 from log.api.distribution import MANAGER_ROLES, _require
 from log.catalog_ops import _price_by_item
 from log.receipt_ops import _buying_price_list, _default_company, _selling_price_list
+from log.services import analytics_settings
 from log.services import item_analytics as ia
+from log.services import stock_position as sp
 from log.utils.batches import expiry_threshold_days
 
 DEFAULT_PERIOD_DAYS = 90
+EXPIRY_PROJECTION_DAYS = ia.EXPIRY_PROJECTION_DAYS
 
 
 def _period(from_date, to_date) -> tuple[str, str]:
@@ -175,19 +178,20 @@ def _valuation_pending(company) -> bool:
 	)
 
 
-def _expiring(limit_date) -> dict[str, dict]:
-	"""Lots en stock dont la DLC tombe avant `limit_date` (périmés compris)."""
-	rows = frappe.db.sql(
-		"""
-		select item, sum(batch_qty) as qty, min(expiry_date) as next_expiry
-		from `tabBatch`
-		where disabled = 0 and batch_qty > 0 and expiry_date is not null and expiry_date <= %s
-		group by item
-		""",
-		limit_date,
-		as_dict=True,
-	)
-	return {row.item: {"qty": flt(row.qty), "next_expiry": row.next_expiry} for row in rows}
+def _current_situation(company, codes, today) -> dict:
+	"""Position de stock, lots des dépôts et commandes fournisseurs ouvertes, en quelques requêtes."""
+	horizon = add_days(today, max(EXPIRY_PROJECTION_DAYS, expiry_threshold_days()))
+	batches = sp.batch_balances(company, sp.items_with_expiring_batches(horizon) & set(codes))
+	_leaves, depots = sp.company_warehouses(company)
+	depot_batches: dict[str, list] = defaultdict(list)
+	for row in batches:
+		if row["warehouse"] in depots:
+			depot_batches[row["item_code"]].append(row)
+	return {
+		"positions": sp.stock_positions(company, codes, today, batches=batches),
+		"batches": depot_batches,
+		"purchase_orders": sp.open_purchase_orders(company, codes),
+	}
 
 
 def _group_names(item_group) -> set[str] | None:
@@ -215,7 +219,16 @@ def _items(codes, item_group=None, brand=None) -> dict[str, dict]:
 	rows = frappe.get_all(
 		"Item",
 		filters=filters,
-		fields=["name", "item_name", "item_group", "brand", "stock_uom", "valuation_rate", "disabled"],
+		fields=[
+			"name",
+			"item_name",
+			"item_group",
+			"brand",
+			"stock_uom",
+			"valuation_rate",
+			"disabled",
+			"lead_time_days",
+		],
 	)
 	return {row.name: row for row in rows}
 
@@ -245,10 +258,13 @@ def _filter_options(sales_rows) -> dict:
 	}
 
 
-def _analysis(from_date, to_date, item_group=None, brand=None, customer=None, stock_history=True) -> dict:
+def _analysis(
+	from_date, to_date, item_group=None, brand=None, customer=None, stock_history=True, thresholds=None
+) -> dict:
 	"""Contexte commun : métriques par article ; `all_sales` reste non filtré pour proposer tous les clients.
 
-	`stock_history=False` évite la lecture du Stock Ledger quand rotation et GMROI ne servent pas.
+	`stock_history=False` évite la lecture du Stock Ledger et de la situation de stock quand rotation,
+	GMROI et alertes de stock ne servent pas (vue Clients).
 	"""
 	company = _default_company()
 	from_date, to_date = _period(from_date, to_date)
@@ -261,7 +277,7 @@ def _analysis(from_date, to_date, item_group=None, brand=None, customer=None, st
 	sales_rows = [row for row in all_sales if not customer or row.customer == customer]
 	previous_rows = [row for row in all_previous if not customer or row.customer == customer]
 	stock = _stock(company)
-	expiry = _expiring(add_days(today, expiry_threshold_days()))
+	thresholds = thresholds or analytics_settings.engine_thresholds(analytics_settings.get_settings())
 	# Sous filtre client, rotation et GMROI ne sont pas calculés : inutile de lire le Stock Ledger.
 	with_history = stock_history and not customer
 	movements = _stock_movements(company, from_date, to_date) if with_history else {}
@@ -269,7 +285,6 @@ def _analysis(from_date, to_date, item_group=None, brand=None, customer=None, st
 	codes = {row.item_code for row in sales_rows} | {row.item_code for row in previous_rows}
 	if not customer:
 		codes |= {code for code, entry in stock.items() if entry["qty"] > 0}
-		codes |= set(expiry)
 		# Articles stockés pendant la période mais épuisés depuis : ils comptent dans le stock moyen.
 		codes |= set(movements)
 	items = _items(codes, item_group, brand)
@@ -277,6 +292,10 @@ def _analysis(from_date, to_date, item_group=None, brand=None, customer=None, st
 	buying = _price_by_item(items, _buying_price_list())
 	last_sales = _last_sales(company)
 	sales, previous = _by_item(sales_rows), _by_item(previous_rows)
+	situation = _current_situation(company, set(items), today) if with_history else {}
+	positions = situation.get("positions") or {}
+	batches = situation.get("batches") or {}
+	orders = situation.get("purchase_orders") or {}
 
 	rows = [
 		ia.item_metrics(
@@ -287,13 +306,16 @@ def _analysis(from_date, to_date, item_group=None, brand=None, customer=None, st
 			today=today,
 			last_sale=last_sales.get(code),
 			previous=previous.get(code),
-			expiry=expiry.get(code),
 			list_price=selling.get(code),
 			buying_price=buying.get(code),
 			stock_history=ia.stock_average(stock.get(code), movements.get(code), days=days)
 			if with_history
 			else None,
 			customer_scope=bool(customer),
+			position=positions.get(code) if with_history else None,
+			batches=batches.get(code),
+			purchase_orders=orders.get(code),
+			thresholds=thresholds,
 		)
 		for code, item in items.items()
 	]
@@ -302,6 +324,7 @@ def _analysis(from_date, to_date, item_group=None, brand=None, customer=None, st
 		"period": {"from_date": from_date, "to_date": to_date, "days": days},
 		"previous_period": {"from_date": prev_from, "to_date": prev_to},
 		"today": today,
+		"thresholds": thresholds,
 		"stock": _stock_context(company),
 		"items": rows,
 		"item_index": items,
@@ -319,12 +342,17 @@ def _stock_context(company) -> dict:
 	}
 
 
-def _thresholds(dormant_days, low_cover_days, overstock_days) -> dict:
-	return {
-		"dormant_days": max(cint(dormant_days) or ia.DEFAULT_DORMANT_DAYS, 1),
-		"low_cover_days": max(cint(low_cover_days) or ia.DEFAULT_LOW_COVER_DAYS, 1),
-		"overstock_days": max(cint(overstock_days) or ia.DEFAULT_OVERSTOCK_DAYS, 1),
-	}
+def _thresholds(dormant_days=None, low_cover_days=None, overstock_days=None) -> dict:
+	"""Seuils du moteur : `Parametres Analyses`, surchargés par la requête si fournis."""
+	thresholds = analytics_settings.engine_thresholds(analytics_settings.get_settings())
+	for key, value in (
+		("dormant_days", dormant_days),
+		("low_cover_days", low_cover_days),
+		("overstock_days", overstock_days),
+	):
+		if cint(value) > 0:
+			thresholds[key] = cint(value)
+	return thresholds
 
 
 # --- API ----------------------------------------------------------------------
@@ -344,18 +372,30 @@ def get_item_analytics(
 	_require(MANAGER_ROLES)
 	customer = _text(customer)
 	thresholds = _thresholds(dormant_days, low_cover_days, overstock_days)
-	data = _analysis(from_date, to_date, _text(item_group), _text(brand), customer)
+	data = _analysis(from_date, to_date, _text(item_group), _text(brand), customer, thresholds=thresholds)
 	rows = data["items"]
 	days = data["period"]["days"]
-	matrix = ia.finalize_items(rows, days=days, stock_alerts=not customer, **thresholds)
+	matrix = ia.finalize_items(
+		rows,
+		days=days,
+		stock_alerts=not customer,
+		valuation_pending=data["stock"]["valuation_pending"],
+		**thresholds,
+	)
 	rows.sort(key=lambda row: (-flt(row["margin"]), -flt(row["stock_value"])))
 	return {
 		"period": data["period"],
 		"previous_period": data["previous_period"],
 		"customer": customer,
-		"thresholds": {**thresholds, "expiry_days": expiry_threshold_days(), "matrix": matrix},
+		"thresholds": {
+			**thresholds,
+			"expiry_days": expiry_threshold_days(),
+			"expiry_projection_days": EXPIRY_PROJECTION_DAYS,
+			"matrix": matrix,
+		},
 		"stock": data["stock"],
-		"totals": ia.totals(rows, days=days, customer_scope=bool(customer)),
+		"totals": ia.totals(rows, days=days, customer_scope=bool(customer), cost_thresholds=thresholds),
+		"impact_summary": ia.impact_summary(rows),
 		"opportunities": ia.profit_opportunities(rows),
 		"quadrants": ia.quadrant_summary(rows),
 		"items": rows,
@@ -521,12 +561,10 @@ def get_item_analytics_detail(item_code, from_date=None, to_date=None):
 		)
 	customers.sort(key=lambda row: -row["revenue"])
 
-	batches = frappe.get_all(
-		"Batch",
-		filters={"item": item_code, "batch_qty": [">", 0], "disabled": 0},
-		fields=["name as batch_no", "batch_qty as qty", "expiry_date"],
-		order_by="expiry_date asc",
-		limit=20,
+	# Lots de la société, par entrepôt (le `batch_qty` du lot est global, toutes sociétés confondues).
+	_leaves, depots = sp.company_warehouses(company)
+	batches = sorted(
+		sp.batch_balances(company, [item_code]), key=lambda row: (row["expiry_date"], row["batch_no"])
 	)
 	return {
 		"item_code": item_code,
@@ -541,11 +579,13 @@ def get_item_analytics_detail(item_code, from_date=None, to_date=None):
 		"stock_as_of": str(now_datetime().replace(microsecond=0)),
 		"batches": [
 			{
-				"batch_no": row.batch_no,
-				"qty": flt(row.qty, 3),
-				"expiry_date": str(row.expiry_date) if row.expiry_date else None,
+				"batch_no": row["batch_no"],
+				"warehouse": row["warehouse"],
+				"in_vehicle": row["warehouse"] not in depots,
+				"qty": flt(row["qty"], 3),
+				"expiry_date": row["expiry_date"],
 			}
-			for row in batches
+			for row in batches[:30]
 		],
 	}
 
@@ -563,3 +603,34 @@ def _stock_by_warehouse(company, item_code) -> list[dict]:
 		as_dict=True,
 	)
 	return [{"warehouse": row.warehouse, "qty": flt(row.qty, 3), "value": flt(row.value, 2)} for row in rows]
+
+
+# --- Paramètres -----------------------------------------------------------------
+
+
+def _settings_payload() -> dict:
+	return {
+		"values": analytics_settings.get_settings(),
+		"defaults": analytics_settings.resolve({}),
+		"labels": analytics_settings.LABELS,
+		# Source unique : Parametres Livraison (lecture seule ici).
+		"expiry_days": expiry_threshold_days(),
+	}
+
+
+@frappe.whitelist()
+def get_analytics_settings():
+	_require(MANAGER_ROLES)
+	return _settings_payload()
+
+
+@frappe.whitelist(methods=["POST"])
+def save_analytics_settings(payload):
+	_require(MANAGER_ROLES)
+	values = frappe.parse_json(payload) if isinstance(payload, str) else (payload or {})
+	doc = frappe.get_single(analytics_settings.DOCTYPE)
+	for field in analytics_settings.FIELDS:
+		if field in values:
+			doc.set(field, values[field])
+	doc.save()
+	return _settings_payload()

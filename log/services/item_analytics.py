@@ -13,22 +13,28 @@ from statistics import median
 
 from frappe.utils import cint, date_diff, flt, getdate
 
+from log.services import analytics_decisions as decisions
+
 DEFAULT_DORMANT_DAYS = 90
 DEFAULT_LOW_COVER_DAYS = 7
 DEFAULT_OVERSTOCK_DAYS = 120
 DISCOUNT_ALERT_RATE = 0.10
 MAX_PERIOD_DAYS = 731
-# Au-delà de cette part du CA (lignes au coût inconnu), la marge n'est plus jugée exploitable.
-COST_INSUFFICIENT_SHARE = 0.5
+# Horizon de projection FEFO : au-delà, le risque de péremption d'un lot n'est pas évalué.
+EXPIRY_PROJECTION_DAYS = 180
+# Part du CA au coût estimé : < 5 % fiabilité élevée, 5 à < 20 % modérée, >= 20 % insuffisante.
+DEFAULT_COST_HIGH_SHARE = 0.05
+DEFAULT_COST_INSUFFICIENT_SHARE = 0.20
 # Écart toléré (DA) entre le stock reconstitué depuis le Stock Ledger et zéro (arrondis de valorisation).
 STOCK_HISTORY_TOLERANCE = 1.0
-COST_STATUSES = ("historical", "partial", "insufficient")
+COST_STATUSES = ("historical", "high", "moderate", "insufficient")
 ABC_LIMITS = (("A", 0.80), ("B", 0.95))
 QUADRANTS = ("star", "locomotive", "pepite", "poids_mort")
 ALERT_TONES = {
 	"negative_margin": "danger",
 	"price_below_cost": "danger",
 	"dormant": "danger",
+	"expired": "danger",
 	"expiry": "danger",
 	"low_cover": "warning",
 	"overstock": "warning",
@@ -64,9 +70,18 @@ def _round(value, precision=2):
 
 def unit_cost(stock_qty=0, stock_value=0, valuation_rate=0, buying_price=0) -> float:
 	"""Coût unitaire actuel : valorisation du stock, sinon valorisation article, sinon prix d'achat tarif."""
+	return unit_cost_with_source(stock_qty, stock_value, valuation_rate, buying_price)[0]
+
+
+def unit_cost_with_source(stock_qty=0, stock_value=0, valuation_rate=0, buying_price=0):
+	"""(coût, source) ; source = `stock`, `valuation`, `buying_price` ou None (aucun coût de substitution)."""
 	if flt(stock_qty) > 0 and flt(stock_value) > 0:
-		return flt(stock_value) / flt(stock_qty)
-	return flt(valuation_rate) or flt(buying_price)
+		return flt(stock_value) / flt(stock_qty), "stock"
+	if flt(valuation_rate) > 0:
+		return flt(valuation_rate), "valuation"
+	if flt(buying_price) > 0:
+		return flt(buying_price), "buying_price"
+	return 0.0, None
 
 
 def sales_cost(known_cost, unknown_qty, fallback_rate, unknown_lines=None) -> tuple[float, bool]:
@@ -79,35 +94,69 @@ def sales_cost(known_cost, unknown_qty, fallback_rate, unknown_lines=None) -> tu
 	return flt(known_cost) + flt(unknown_qty) * flt(fallback_rate), estimated
 
 
-def cost_status(lines, unknown_lines, estimated_share, fallback_rate) -> str | None:
-	"""Fiabilité de la marge : historique, partiellement estimée, ou données insuffisantes.
+def cost_status(
+	lines,
+	unknown_lines,
+	estimated_share,
+	fallback_rate,
+	*,
+	fallback_source="stock",
+	high_share=DEFAULT_COST_HIGH_SHARE,
+	insufficient_share=DEFAULT_COST_INSUFFICIENT_SHARE,
+) -> str | None:
+	"""Fiabilité de la marge selon la part du CA au coût estimé.
 
-	Insuffisant = plus de la moitié du CA au coût inconnu, ou aucun coût actuel pour l'estimer.
+	- 0 % : `historical` (coûts historiques disponibles) ;
+	- moins de `high_share` : `high` (fiabilité élevée) ;
+	- de `high_share` à moins de `insufficient_share` : `moderate` ;
+	- `insufficient_share` ou plus, ou aucun coût de substitution : `insufficient`.
+	Un substitut issu du seul tarif d'achat (sans valorisation de stock) plafonne à `moderate`.
 	"""
 	if not cint(lines):
 		return None
 	if not cint(unknown_lines):
 		return "historical"
-	if flt(fallback_rate) <= 0 or flt(estimated_share) > COST_INSUFFICIENT_SHARE:
+	if flt(fallback_rate) <= 0 or not fallback_source or flt(estimated_share) >= insufficient_share:
 		return "insufficient"
-	return "partial"
+	if flt(estimated_share) < high_share and fallback_source != "buying_price":
+		return "high"
+	return "moderate"
 
 
-def cost_quality(sales: dict | None, fallback_rate) -> dict:
+def cost_quality(sales: dict | None, fallback_rate, *, fallback_source="stock", thresholds=None) -> dict:
 	"""Qualité des coûts d'un ensemble de lignes de BL (agrégées par `SALES_COLUMNS`)."""
-	sales = sales or {}
+	sales, thresholds = sales or {}, thresholds or {}
 	lines, unknown_lines = cint(sales.get("lines")), cint(sales.get("unknown_lines"))
 	gross, unknown_revenue = flt(sales.get("gross_revenue")), flt(sales.get("unknown_revenue"))
 	share = unknown_revenue / gross if gross > 0 else (1.0 if unknown_lines else 0.0)
+	status = cost_status(
+		lines,
+		unknown_lines,
+		share,
+		fallback_rate,
+		fallback_source=fallback_source,
+		high_share=thresholds.get("cost_high_share", DEFAULT_COST_HIGH_SHARE),
+		insufficient_share=thresholds.get("cost_insufficient_share", DEFAULT_COST_INSUFFICIENT_SHARE),
+	)
 	return {
 		"cost_estimated_lines": unknown_lines,
 		"cost_estimated_share": _round(share, 4) if lines else None,
 		"cost_estimated_amount": _round(abs(flt(sales.get("unknown_qty")) * flt(fallback_rate))),
 		"cost_estimated_revenue": _round(unknown_revenue),
 		"cost_coverage": _round(1 - share, 4) if lines else None,
-		"cost_status": cost_status(lines, unknown_lines, share, fallback_rate),
+		"cost_status": status,
+		"cost_fallback_source": fallback_source if unknown_lines else None,
 		"gross_revenue": _round(gross),
 	}
+
+
+def movement_weight(posting_date, from_date, days: int) -> int:
+	"""Nombre de jours de la période qui précèdent un mouvement (copie Python de l'expression SQL).
+
+	`least(datediff(posting_date, from_date), days)` : 0 le premier jour, `days` après la fin de période.
+	Ne s'applique qu'aux mouvements datés du premier jour de la période ou après.
+	"""
+	return min(date_diff(getdate(posting_date), getdate(from_date)), max(days, 1))
 
 
 def stock_average(current: dict | None, movements: dict | None, *, days: int) -> dict:
@@ -116,27 +165,39 @@ def stock_average(current: dict | None, movements: dict | None, *, days: int) ->
 	`current` = Bin (qty, value) ; `movements` = agrégats du Stock Ledger depuis le début de période :
 	- `value_since` / `qty_since` : variations datées du premier jour de la période ou après ;
 	- `value_after` / `qty_after` : variations datées après la fin de période ;
-	- `value_weight` / `qty_weight` : Σ variation x min(jours écoulés depuis le début, durée).
+	- `value_weight` / `qty_weight` : Σ variation x `movement_weight`.
 
-	Valeur fin de journée t : V(t) = V_actuelle - Σ variations postérieures à t. La moyenne des V(t)
-	sur les N jours vaut V_actuelle - value_weight / N (chaque variation pèse les jours qui la précèdent
-	dans la période). Le stock d'ouverture est donc pris en compte même sans mouvement.
+	Valeur fin de journée t : V(t) = V_actuelle - Σ variations datées après t. Sur les jours s..e (N jours),
+	Σ_t V(t) = N x V_actuelle - Σ_p variation_p x #{t dans [s, e] : t < p}, et #{…} = min(p - s, N) :
+	p - s pour un mouvement de la période, N pour un mouvement postérieur à la fin (il est retiré de
+	chaque jour). D'où moyenne = V_actuelle - value_weight / N, stock d'ouverture compris.
+
+	L'historique est jugé inexploitable si une valeur ou une quantité reconstituée est négative au-delà
+	des arrondis : stock négatif autorisé, ou écart entre Bin et Stock Ledger.
 	"""
 	current, movements = current or {}, movements or {}
 	n = max(days, 1)
 	value, qty = flt(current.get("value")), flt(current.get("qty"))
-	opening_value = value - flt(movements.get("value_since"))
-	closing_value = value - flt(movements.get("value_after"))
-	average_value = value - flt(movements.get("value_weight")) / n
-	average_qty = qty - flt(movements.get("qty_weight")) / n
-	tolerance = STOCK_HISTORY_TOLERANCE + abs(value) * 0.001
-	available = min(opening_value, closing_value, average_value) >= -tolerance
+	values = {
+		"opening": value - flt(movements.get("value_since")),
+		"closing": value - flt(movements.get("value_after")),
+		"average": value - flt(movements.get("value_weight")) / n,
+	}
+	qtys = {
+		"opening": qty - flt(movements.get("qty_since")),
+		"closing": qty - flt(movements.get("qty_after")),
+		"average": qty - flt(movements.get("qty_weight")) / n,
+	}
+	value_tolerance = STOCK_HISTORY_TOLERANCE + abs(value) * 0.001
+	qty_tolerance = 0.001 + abs(qty) * 0.001
+	available = min(values.values()) >= -value_tolerance and min(qtys.values()) >= -qty_tolerance
 	return {
-		"average_stock_value": _round(max(average_value, 0)) if available else None,
-		"average_stock_qty": _round(max(average_qty, 0), 3) if available else None,
-		"opening_stock_value": _round(max(opening_value, 0)) if available else None,
-		"closing_stock_value": _round(max(closing_value, 0)) if available else None,
+		"average_stock_value": _round(max(values["average"], 0)) if available else None,
+		"average_stock_qty": _round(max(qtys["average"], 0), 3) if available else None,
+		"opening_stock_value": _round(max(values["opening"], 0)) if available else None,
+		"closing_stock_value": _round(max(values["closing"], 0)) if available else None,
 		"stock_history_available": available,
+		"stock_history_issue": None if available else "negative_reconstruction",
 	}
 
 
@@ -206,6 +267,62 @@ def discount_metrics(sales: dict | None) -> dict:
 	}
 
 
+EMPTY_SITUATION = {
+	"physical_qty": None,
+	"vehicle_qty": None,
+	"depot_qty": None,
+	"reserved_qty": None,
+	"open_order_qty": None,
+	"available_qty": None,
+	"net_available_qty": None,
+	"expired_qty": 0.0,
+	"expired_value": 0.0,
+	"expiring_qty": 0.0,
+	"expiring_value": 0.0,
+	"expiry_risk_days": None,
+	"next_expiry": None,
+	"expiry_batches": [],
+	"lead_time_days": None,
+	"lead_time_source": None,
+	"incoming_qty": 0.0,
+	"incoming_in_lead_qty": 0.0,
+}
+
+
+def _current_situation(
+	item, position, batches, purchase_orders, *, today, daily_qty, unit, thresholds
+) -> dict:
+	"""Disponibilité, lots (FEFO) et réapprovisionnement : situation actuelle de l'article."""
+	if position is None and not batches and not purchase_orders:
+		return dict(EMPTY_SITUATION)
+	position = position or {}
+	lead_item = cint(item.get("lead_time_days"))
+	lead = lead_item if lead_item > 0 else cint(thresholds.get("default_lead_time_days", 7))
+	risk = decisions.fefo_expiry_risk(
+		batches or [],
+		daily_qty=max(daily_qty, 0.0),
+		today=today,
+		committed_qty=flt(position.get("reserved_qty")),
+		unit_cost=unit,
+		horizon_days=EXPIRY_PROJECTION_DAYS,
+	)
+	return {
+		**EMPTY_SITUATION,
+		**{key: position.get(key) for key in EMPTY_SITUATION if key in position},
+		"expired_qty": risk["expired_qty"],
+		"expired_value": risk["expired_value"],
+		"expiring_qty": risk["at_risk_qty"],
+		"expiring_value": risk["at_risk_value"],
+		"expiry_risk_days": risk["risk_days"],
+		"next_expiry": risk["next_expiry"],
+		"expiry_batches": risk["batches"],
+		"lead_time_days": lead,
+		"lead_time_source": "item" if lead_item > 0 else "default",
+		"incoming_qty": _round(sum(flt(po["qty"]) for po in purchase_orders or []), 3),
+		"incoming_in_lead_qty": _round(decisions.incoming_within(purchase_orders, today, lead), 3),
+	}
+
+
 def item_metrics(
 	item: dict,
 	sales: dict | None,
@@ -215,22 +332,31 @@ def item_metrics(
 	today,
 	last_sale=None,
 	previous: dict | None = None,
-	expiry: dict | None = None,
 	list_price=None,
 	buying_price=None,
 	stock_history: dict | None = None,
 	customer_scope=False,
+	position: dict | None = None,
+	batches: list | None = None,
+	purchase_orders: list | None = None,
+	thresholds: dict | None = None,
 ) -> dict:
 	"""Indicateurs d'un article sur la période (ventes nettes des retours, coût réel des BL).
 
 	Rotation et GMROI rapportent la période au stock moyen de la période (`stock_history`, issu de
 	`stock_average`) ; la couverture et les alertes restent sur le stock actuel. Sous filtre client,
 	les ventes ne concernent qu'un client : rotation, GMROI et couverture n'ont plus de sens.
+
+	Situation actuelle (hors filtre client) : `position` (`stock_position.position`), `batches` (lots
+	des dépôts, pour le risque FEFO) et `purchase_orders` (reste à recevoir) ; `thresholds` =
+	`analytics_settings.engine_thresholds`.
 	"""
-	sales, stock, previous, expiry = sales or {}, stock or {}, previous or {}, expiry or {}
-	history = stock_history or {}
+	sales, stock, previous = sales or {}, stock or {}, previous or {}
+	history, thresholds = stock_history or {}, thresholds or {}
 	stock_qty, stock_value = flt(stock.get("qty")), flt(stock.get("value"))
-	cost_now = unit_cost(stock_qty, stock_value, item.get("valuation_rate"), buying_price)
+	cost_now, cost_source = unit_cost_with_source(
+		stock_qty, stock_value, item.get("valuation_rate"), buying_price
+	)
 	qty, revenue = flt(sales.get("qty")), flt(sales.get("revenue"))
 	cost, estimated = sales_cost(
 		sales.get("known_cost"), sales.get("unknown_qty"), cost_now, sales.get("unknown_lines")
@@ -247,6 +373,20 @@ def item_metrics(
 	average_value = None if customer_scope else history.get("average_stock_value")
 	history_available = bool(history.get("stock_history_available")) and not customer_scope
 	turns_base = average_value if history_available and flt(average_value) > 0 else None
+	current = (
+		{}
+		if customer_scope
+		else _current_situation(
+			item,
+			position,
+			batches,
+			purchase_orders,
+			today=today,
+			daily_qty=daily_qty,
+			unit=cost_now,
+			thresholds=thresholds,
+		)
+	)
 	return {
 		"item_code": item.get("name"),
 		"item_name": item.get("item_name") or item.get("name"),
@@ -261,7 +401,7 @@ def item_metrics(
 		"margin_rate": _round(_ratio(margin, revenue), 4) if revenue > 0 else None,
 		"markup": _round(_ratio(margin, cost), 4) if cost > 0 else None,
 		"cost_estimated": estimated,
-		**cost_quality(sales, cost_now),
+		**cost_quality(sales, cost_now, fallback_source=cost_source, thresholds=thresholds),
 		"customers": int(flt(sales.get("customers"))),
 		"deliveries": int(flt(sales.get("deliveries"))),
 		"avg_price": _round(avg_price),
@@ -274,15 +414,15 @@ def item_metrics(
 		"stock_value": _round(stock_value),
 		"average_stock_value": average_value,
 		"average_stock_qty": None if customer_scope else history.get("average_stock_qty"),
+		"opening_stock_value": None if customer_scope else history.get("opening_stock_value"),
+		"closing_stock_value": None if customer_scope else history.get("closing_stock_value"),
 		"stock_history_available": history_available,
 		"cover_days": _round(stock_qty / daily_qty, 1) if daily_qty > 0 and not customer_scope else None,
 		"rotation": _round(cost * annual / turns_base, 2) if turns_base else None,
 		"gmroi": _round(margin * annual / turns_base, 2) if turns_base else None,
 		"last_sale": last_sale,
 		"days_since_last_sale": date_diff(getdate(today), getdate(last_sale)) if last_sale else None,
-		"expiring_qty": _round(flt(expiry.get("qty")), 3),
-		"expiring_value": _round(flt(expiry.get("qty")) * cost_now),
-		"next_expiry": str(getdate(expiry["next_expiry"])) if expiry.get("next_expiry") else None,
+		**current,
 		"prev_revenue": _round(flt(previous.get("revenue"))),
 		"prev_margin": _round(prev_margin),
 		"revenue_delta": _round(_delta(revenue, previous.get("revenue")), 4),
@@ -297,66 +437,158 @@ def item_alerts(
 	dormant_days=DEFAULT_DORMANT_DAYS,
 	low_cover_days=DEFAULT_LOW_COVER_DAYS,
 	overstock_days=DEFAULT_OVERSTOCK_DAYS,
+	discount_rate=DISCOUNT_ALERT_RATE,
+	urgent_days=7,
+	priority_days=30,
 	stock_alerts=True,
+	valuation_pending=False,
+	**_ignored,
 ) -> list[dict]:
-	"""Alertes chiffrées : `impact` en DA (perte, argent immobilisé ou marge en jeu), `value` = mesure affichée.
+	"""Alertes catégorisées (cf. `analytics_decisions`) ; `impact` = `impact_amount` en DA.
 
-	`estimated` signale un montant calculé en partie sur des coûts estimés. Une marge aux données
-	insuffisantes ne déclenche pas d'alerte de perte : seule l'alerte de fiabilité est émise.
+	Pas de double comptage dans une même catégorie : la valeur des lots périmés ou à risque
+	(capital menacé) est retirée du stock dormant ou excédentaire (capital immobilisé) ; dormant,
+	rupture et surstock restent exclusifs. Une marge aux données insuffisantes ne déclenche pas
+	d'alerte de perte : seule l'alerte de fiabilité est émise.
 	"""
 	alerts = []
 	qty, margin = flt(row.get("qty")), flt(row.get("margin"))
 	stock_qty, stock_value = flt(row.get("stock_qty")), flt(row.get("stock_value"))
 	cover = row.get("cover_days")
-	monthly_margin = margin / max(days, 1) * 30
 	status = row.get("cost_status")
+	margin_trust = decisions.margin_confidence(status)
+	stock_trust = "medium" if valuation_pending else "high"
+	horizons = {"urgent_days": urgent_days, "priority_days": priority_days}
 
-	def add(code, impact, value=None, *, tone=None, estimated=False):
+	def add(code, amount, value=None, **options):
 		alerts.append(
-			{
-				"code": code,
-				"tone": tone or ALERT_TONES[code],
-				"impact": _round(max(flt(impact), 0)),
-				"value": value,
-				"estimated": estimated,
-			}
+			decisions.make_alert(
+				code, tone=ALERT_TONES[code], amount=amount, value=value, **horizons, **options
+			)
 		)
 
 	if qty > 0 and margin < 0 and status != "insufficient":
-		add("negative_margin", -margin, row.get("margin_rate"), estimated=status == "partial")
+		add(
+			"negative_margin",
+			-margin,
+			row.get("margin_rate"),
+			basis="observed" if status == "historical" else "estimated",
+			confidence=margin_trust,
+			calculation="CA livré - coût des ventes de la période",
+		)
+	commercial = row.get("commercial_discount")
+	if commercial is not None and commercial >= discount_rate:
+		coverage = row.get("discount_coverage")
+		add(
+			"discount",
+			row.get("commercial_discount_amount"),
+			commercial,
+			confidence="high" if coverage is None or coverage >= 0.95 else "medium",
+			calculation="Tarif enregistré sur les BL - CA net, hors promotions et gratuités",
+		)
 	list_price, unit = flt(row.get("list_price")), flt(row.get("unit_cost"))
 	if list_price and unit and list_price < unit:
 		add(
 			"price_below_cost",
-			(unit - list_price) * qty / max(days, 1) * 30,
+			(unit - list_price) * max(qty, 0) / max(days, 1) * 30,
 			_round(list_price / unit - 1, 4),
-			estimated=True,
+			basis="projected",
+			confidence="medium" if row.get("cost_fallback_source") == "buying_price" else "high",
+			time_horizon="future",
+			calculation="(coût actuel - tarif actuel) x ventes mensuelles moyennes",
 		)
-	commercial = row.get("commercial_discount")
-	if commercial is not None and commercial >= DISCOUNT_ALERT_RATE:
-		add("discount", row.get("commercial_discount_amount"), commercial)
 	if stock_alerts:
+		menaced = flt(row.get("expired_value")) + flt(row.get("expiring_value"))
 		last = row.get("days_since_last_sale")
+		daily_qty = qty / max(days, 1)
+		stockout = (
+			decisions.stockout_risk(
+				net_available=row.get("net_available_qty")
+				if row.get("net_available_qty") is not None
+				else stock_qty,
+				daily_qty=daily_qty,
+				daily_margin=margin / max(days, 1),
+				lead_time_days=row.get("lead_time_days") or 0,
+				incoming_qty=row.get("incoming_in_lead_qty"),
+				low_cover_days=low_cover_days,
+			)
+			if qty > 0
+			else None
+		)
 		if stock_qty > 0 and (last is None or last >= dormant_days):
-			add("dormant", stock_value, last)
-		elif cover is not None and qty > 0 and cover < low_cover_days:
-			add("low_cover", monthly_margin, cover, estimated=True)
+			add(
+				"dormant",
+				max(stock_value - menaced, 0),
+				last,
+				confidence=stock_trust,
+				calculation="Valeur du stock actuel, hors lots déjà comptés en capital menacé",
+			)
+		elif stockout:
+			add(
+				"low_cover",
+				stockout["margin_at_risk"],
+				stockout["cover_days"],
+				basis="projected",
+				confidence="low"
+				if margin_trust == "low"
+				else "medium"
+				if row.get("lead_time_source") != "item" or margin_trust == "medium"
+				else "high",
+				horizon_days=int(stockout["cover_days"]),
+				calculation=(
+					f"{stockout['shortage_days']} j de rupture probables x marge journalière moyenne "
+					f"(couverture projetée {stockout['projected_cover_days']} j, délai {row.get('lead_time_days') or 0} j)"
+				),
+			)
 		elif cover is not None and cover > overstock_days and stock_value > 0:
-			add("overstock", stock_value * (1 - overstock_days / cover), cover)
+			excess = stock_value * (1 - overstock_days / cover) - menaced
+			if excess > 0:
+				add(
+					"overstock",
+					excess,
+					cover,
+					confidence=stock_trust,
+					calculation="Valeur au-delà de la couverture cible, hors lots en capital menacé",
+				)
+		if flt(row.get("expired_value")) > 0:
+			add(
+				"expired",
+				row.get("expired_value"),
+				row.get("expired_qty"),
+				confidence=stock_trust,
+				calculation="Lots des dépôts dont la DLC est dépassée x coût actuel",
+			)
 		if flt(row.get("expiring_value")) > 0:
-			add("expiry", row.get("expiring_value"), row.get("next_expiry"), estimated=True)
+			add(
+				"expiry",
+				row.get("expiring_value"),
+				row.get("next_expiry"),
+				basis="projected",
+				confidence="medium",
+				horizon_days=row.get("expiry_risk_days"),
+				calculation="Quantité non écoulée avant DLC au rythme moyen des ventes (FEFO) x coût actuel",
+			)
 	if row.get("cost_estimated"):
-		add(
-			"estimated_cost",
-			0,
-			row.get("cost_estimated_share"),
-			tone="warning" if status == "insufficient" else "neutral",
+		alerts.append(
+			{
+				**decisions.make_alert(
+					"estimated_cost",
+					tone="warning" if status == "insufficient" else "neutral",
+					amount=0,
+					value=row.get("cost_estimated_share"),
+					confidence=margin_trust,
+				),
+				"time_horizon": "past",
+			}
 		)
 	return alerts
 
 
 def finalize_items(rows: list[dict], *, days: int, stock_alerts=True, **thresholds) -> dict:
-	"""Ajoute part de marge, ABC, quadrant et alertes ; renvoie aussi les seuils de la matrice."""
+	"""Ajoute part de marge, ABC, quadrant, alertes, impacts par catégorie et priorité.
+
+	`impact` = montant de l'alerte qui fixe la priorité (jamais la somme des alertes).
+	"""
 	total_margin = sum(flt(row.get("margin")) for row in rows if flt(row.get("margin")) > 0)
 	classes = abc_classes(
 		{row["item_code"]: flt(row.get("margin")) for row in rows if flt(row.get("qty")) > 0}
@@ -369,13 +601,46 @@ def finalize_items(rows: list[dict], *, days: int, stock_alerts=True, **threshol
 		row["abc"] = classes.get(row["item_code"])
 		row["quadrant"] = quadrant(row, matrix)
 		row["alerts"] = item_alerts(row, days=days, stock_alerts=stock_alerts, **thresholds)
-		row["impact"] = _round(sum(flt(alert["impact"]) for alert in row["alerts"]))
+		row["impacts"] = decisions.item_impacts(row["alerts"])
+		row["priority"] = decisions.priority_of(row["alerts"])
+		row["impact"] = row["priority"]["amount"] if row["priority"] else 0
 	return matrix
 
 
-def totals(rows: list[dict], *, days: int, customer_scope=False) -> dict:
+def impact_summary(rows: list[dict]) -> dict:
+	"""Par catégorie : montant, part estimée, articles et paliers. Les catégories ne s'additionnent pas."""
+	result = {
+		key: {"amount": 0.0, "estimated_amount": 0.0, "count": 0, "tiers": dict.fromkeys(decisions.TIERS, 0)}
+		for key in decisions.IMPACT_CATEGORIES
+	}
+	for row in rows:
+		seen = set()
+		for alert in row.get("alerts", []):
+			category = alert.get("impact_category")
+			if not category:
+				continue
+			entry = result[category]
+			entry["amount"] += flt(alert["impact_amount"])
+			if alert.get("estimated"):
+				entry["estimated_amount"] += flt(alert["impact_amount"])
+			if category not in seen:
+				entry["count"] += 1
+				seen.add(category)
+			entry["tiers"][alert["severity"]] += 1
+	return {
+		key: {
+			**entry,
+			"amount": _round(entry["amount"]),
+			"estimated_amount": _round(entry["estimated_amount"]),
+		}
+		for key, entry in result.items()
+	}
+
+
+def totals(rows: list[dict], *, days: int, customer_scope=False, cost_thresholds=None) -> dict:
 	"""Totaux de la sélection. GMROI et rotation = Σ marges (ou coûts) / Σ stocks moyens,
 	sur les seuls articles dont l'historique de stock est exploitable (jamais une moyenne de ratios)."""
+	cost_thresholds = cost_thresholds or {}
 	revenue = sum(flt(row.get("revenue")) for row in rows)
 	cost = sum(flt(row.get("cost")) for row in rows)
 	margin = revenue - cost
@@ -415,7 +680,16 @@ def totals(rows: list[dict], *, days: int, customer_scope=False) -> dict:
 			"estimated_share": _round(share, 4) if gross > 0 else None,
 			"estimated_amount": _round(sum(flt(row.get("cost_estimated_amount")) for row in rows)),
 			"coverage": _round(1 - share, 4) if gross > 0 else None,
-			"status": cost_status(lines, estimated_lines, share, 1),
+			"status": cost_status(
+				lines,
+				estimated_lines,
+				share,
+				1,
+				high_share=cost_thresholds.get("cost_high_share", DEFAULT_COST_HIGH_SHARE),
+				insufficient_share=cost_thresholds.get(
+					"cost_insufficient_share", DEFAULT_COST_INSUFFICIENT_SHARE
+				),
+			),
 			"insufficient_items": sum(1 for row in rows if row.get("cost_status") == "insufficient"),
 		},
 		"discount_amount": _round(discount_amount),
@@ -435,16 +709,17 @@ def totals(rows: list[dict], *, days: int, customer_scope=False) -> dict:
 
 
 def profit_opportunities(rows: list[dict]) -> dict:
-	"""Gisements de profit : somme des impacts par type d'alerte, et nombre d'articles concernés."""
-	result = {code: {"amount": 0.0, "count": 0} for code in ALERT_TONES if code != "estimated_cost"}
+	"""Par type d'alerte : montant, nombre d'articles et catégorie d'impact (à ne pas additionner)."""
+	result = {
+		code: {"amount": 0.0, "count": 0, "category": category}
+		for code, category in decisions.ALERT_CATEGORY.items()
+	}
 	for row in rows:
 		for alert in row.get("alerts", []):
 			if alert["code"] in result:
 				result[alert["code"]]["amount"] += flt(alert["impact"])
 				result[alert["code"]]["count"] += 1
-	return {
-		code: {"amount": _round(entry["amount"]), "count": entry["count"]} for code, entry in result.items()
-	}
+	return {code: {**entry, "amount": _round(entry["amount"])} for code, entry in result.items()}
 
 
 def quadrant_summary(rows: list[dict]) -> dict:
