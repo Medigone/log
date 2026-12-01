@@ -1364,7 +1364,7 @@ class TestPilotageExpiryScope(unittest.TestCase):
 
 class TestBenchmark(unittest.TestCase):
 	def test_benchmark_measures_sql_and_payload_without_writing(self):
-		from log import analytics_benchmark, item_analytics_ops
+		from log import analytics_benchmark, item_analytics_ops, pilotage_ops
 
 		db = MagicMock()
 		db.sql.return_value = []
@@ -1380,9 +1380,10 @@ class TestBenchmark(unittest.TestCase):
 			patch.object(analytics_benchmark, "nowdate", return_value=TODAY),
 			patch.object(item_analytics_ops, "get_item_analytics", side_effect=endpoint),
 			patch.object(item_analytics_ops, "get_customer_analytics", side_effect=endpoint),
+			patch.object(pilotage_ops, "get_stock_operations", side_effect=endpoint),
 		):
 			report = analytics_benchmark.run(periods=[30], runs=2)
-		self.assertEqual([entry["endpoint"] for entry in report], ["articles", "clients"])
+		self.assertEqual([entry["endpoint"] for entry in report], ["articles", "clients", "pilotage_stock"])
 		self.assertEqual(report[0]["queries"], 2)
 		self.assertEqual(report[0]["rows"], 1)
 		self.assertGreater(report[0]["json_bytes"], 0)
