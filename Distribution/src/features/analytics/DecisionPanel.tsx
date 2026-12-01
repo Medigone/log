@@ -18,6 +18,8 @@ import {
   priorityActions,
   QUADRANT_ORDER,
   QUADRANTS,
+  rankedAlerts,
+  TIERS,
 } from "@/features/analytics/analyticsShared";
 import { ProfitScatter } from "@/features/analytics/ProfitScatter";
 
@@ -106,7 +108,8 @@ export function DecisionPanel({
             Actions prioritaires
           </CardTitle>
           <p className="t-meta text-muted-foreground">
-            Articles classés par montant en jeu : perte, stock immobilisé ou marge menacée. ≈ = montant estimé.
+            Classement : palier (urgent, prioritaire, à planifier), puis fiabilité des données, puis montant de l’alerte principale.
+            ≈ = montant estimé ou projeté.
           </p>
         </CardHeader>
         <CardContent className="p-0">
@@ -158,8 +161,9 @@ function QuadrantTile({ quadrant, data, onClick }: { quadrant: Quadrant; data: I
 }
 
 function PriorityRow({ rank, row, onOpen }: { rank: number; row: ItemAnalyticsRow; onOpen: () => void }) {
-  const alerts = row.alerts.filter((alert) => alert.code !== "estimated_cost").sort((a, b) => b.impact - a.impact);
+  const alerts = rankedAlerts(row);
   const main = alerts[0];
+  const tier = row.priority?.tier ?? main?.severity;
   return (
     <li>
       <button type="button" onClick={onOpen} className="flex w-full items-start gap-3 px-4 py-3 text-left hover:bg-muted/50">
@@ -169,6 +173,11 @@ function PriorityRow({ rank, row, onOpen }: { rank: number; row: ItemAnalyticsRo
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="truncate font-medium">{row.item_name}</span>
+            {tier && (
+              <StatusBadge tone={TIERS[tier].tone} size="sm" dot={false}>
+                {TIERS[tier].label}
+              </StatusBadge>
+            )}
             {alerts.slice(0, 2).map((alert) => (
               <StatusBadge key={alert.code} tone={alert.tone} size="sm">
                 {ALERT_LABELS[alert.code]}
@@ -176,11 +185,10 @@ function PriorityRow({ rank, row, onOpen }: { rank: number; row: ItemAnalyticsRo
             ))}
           </div>
           {main && <p className="mt-0.5 t-meta text-muted-foreground">{alertDetail(main)}</p>}
+          {row.priority?.reason && <p className="mt-0.5 t-meta text-muted-foreground">Pourquoi : {row.priority.reason}</p>}
           <p className="mt-1 text-xs font-medium text-foreground">→ {primaryAction(row)}</p>
         </div>
-        <span className="num shrink-0 text-right text-sm font-semibold">
-          {formatEstimatedMoney(row.impact, alerts.some((alert) => alert.estimated && alert.impact > 0))}
-        </span>
+        <span className="num shrink-0 text-right text-sm font-semibold">{formatEstimatedMoney(row.impact, main?.estimated)}</span>
       </button>
     </li>
   );

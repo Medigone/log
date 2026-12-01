@@ -10,6 +10,7 @@ import {
   LoaderCircle,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   TrendingUp,
   TriangleAlert,
   X,
@@ -26,9 +27,17 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Toolbar } from "@/components/ui/toolbar";
 import { cn } from "@/lib/utils";
 import { apiErrorMessage } from "@/shared/api/distribution";
-import { useItemAnalytics, type AbcClass, type ItemAnalyticsData, type ItemAnalyticsRow, type Quadrant } from "@/shared/api/analytics";
+import {
+  useItemAnalytics,
+  type AbcClass,
+  type ImpactCategory,
+  type ItemAnalyticsData,
+  type ItemAnalyticsRow,
+  type Quadrant,
+} from "@/shared/api/analytics";
 import { formatMoney, formatShortDate } from "@/shared/format";
 import { CostStatusBadge, InfoHint } from "@/features/analytics/AnalyticsHints";
+import { AnalyticsSettingsDialog } from "@/features/analytics/AnalyticsSettingsDialog";
 import { CustomerAnalyticsTable } from "@/features/analytics/CustomerAnalyticsTable";
 import { DecisionPanel } from "@/features/analytics/DecisionPanel";
 import { ItemAnalyticsTable } from "@/features/analytics/ItemAnalyticsTable";
@@ -45,7 +54,8 @@ import {
   formatPercent,
   formatRatio,
   itemsCsv,
-  OPPORTUNITIES,
+  IMPACT_CATEGORIES,
+  marginIsEstimated,
   PERIOD_PRESETS,
   presetRange,
   QUADRANTS,
@@ -71,6 +81,11 @@ const ALERT_OPTIONS = [
   ...(Object.keys(ALERT_LABELS) as Array<keyof typeof ALERT_LABELS>).map((value) => ({ value, label: ALERT_LABELS[value] })),
 ];
 
+const CATEGORY_OPTIONS = [
+  { value: "", label: "Toutes les natures" },
+  ...IMPACT_CATEGORIES.map((entry) => ({ value: entry.key, label: entry.label })),
+];
+
 function namesToOptions(names: string[] | undefined, allLabel: string) {
   return [{ value: "", label: allLabel }, ...(names ?? []).map((name) => ({ value: name, label: name }))];
 }
@@ -85,6 +100,7 @@ export function ItemAnalyticsPage() {
   const [tab, setTab] = useState<Tab>("decisions");
   const [filters, setFilters] = useState<ItemFilters>(EMPTY_FILTERS);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const query = { fromDate: range.from, toDate: range.to, itemGroup, brand, customer };
   const { data, error, isLoading, isValidating, mutate } = useItemAnalytics(query);
@@ -125,6 +141,9 @@ export function ItemAnalyticsPage() {
         description="Ce qui rapporte, ce qui tourne, ce qui immobilise votre trésorerie, et quoi faire pour augmenter la marge."
         actions={
           <>
+            <Button variant="outline" onClick={() => setSettingsOpen(true)}>
+              <SlidersHorizontal /> Paramètres
+            </Button>
             <Button variant="outline" onClick={exportCsv} disabled={!rows.length}>
               <Download /> Exporter
             </Button>
@@ -135,6 +154,8 @@ export function ItemAnalyticsPage() {
           </>
         }
       />
+
+      {settingsOpen && <AnalyticsSettingsDialog onClose={() => setSettingsOpen(false)} onSaved={() => void mutate()} />}
 
       <Toolbar>
         <div className="flex items-center gap-0.5 rounded-md border bg-background p-0.5" role="group" aria-label="Période rapide">
@@ -180,7 +201,7 @@ export function ItemAnalyticsPage() {
 
       {result && <DataScope data={result} />}
       <Kpis data={result} onShowAlerts={() => showArticles({ alert: "any" })} />
-      {result && <Opportunities data={result} onPick={(alert) => showArticles({ alert })} />}
+      {result && <ImpactCategories data={result} onPick={(category) => showArticles({ category })} />}
 
       <Tabs value={tab} onValueChange={(value) => setTab(String(value || "decisions") as Tab)} aria-label="Vues de l'analyse">
         <TabsList variant="line">
@@ -230,7 +251,13 @@ export function ItemAnalyticsPage() {
               onChange={(value) => setFilters((current) => ({ ...current, alert: value as AlertFilter }))}
               options={ALERT_OPTIONS}
             />
-            {(filters.search || filters.quadrant || filters.abc || filters.alert) && (
+            <FilterSelect
+              label="Nature"
+              value={filters.category}
+              onChange={(value) => setFilters((current) => ({ ...current, category: value as ImpactCategory | "" }))}
+              options={CATEGORY_OPTIONS}
+            />
+            {(filters.search || filters.quadrant || filters.abc || filters.alert || filters.category) && (
               <Button variant="ghost" size="sm" onClick={() => setFilters(EMPTY_FILTERS)}>
                 <X /> Effacer
               </Button>
@@ -277,7 +304,7 @@ export function ItemAnalyticsPage() {
 function DataScope({ data }: { data: ItemAnalyticsData }) {
   const quality = data.totals.cost_quality;
   const warnings: string[] = [];
-  if (quality.status === "partial" || quality.status === "insufficient") {
+  if (marginIsEstimated(quality.status)) {
     warnings.push(
       `${formatPercent(quality.estimated_share)} du CA livré a un coût estimé au coût actuel (≈ ${formatMoney(quality.estimated_amount)} de coût des ventes, ${quality.estimated_items} article${quality.estimated_items > 1 ? "s" : ""}).`,
     );
@@ -345,7 +372,7 @@ function Kpis({ data, onShowAlerts }: { data?: ItemAnalyticsData; onShowAlerts: 
     const text = formatDelta(value);
     return text ? <StatusBadge tone={deltaTone(value)} size="sm" dot={false}>{text}</StatusBadge> : null;
   };
-  const marginEstimated = totals?.cost_quality.status === "partial" || totals?.cost_quality.status === "insufficient";
+  const marginEstimated = marginIsEstimated(totals?.cost_quality.status);
   const averageStock = totals?.average_stock_value != null ? `Stock moyen ${formatMoney(totals.average_stock_value)}` : "Stock moyen";
   return (
     <section
@@ -423,24 +450,34 @@ function Kpis({ data, onShowAlerts }: { data?: ItemAnalyticsData; onShowAlerts: 
   );
 }
 
-function Opportunities({ data, onPick }: { data: ItemAnalyticsData; onPick: (alert: AlertFilter) => void }) {
-  const entries = OPPORTUNITIES.filter((entry) => data.opportunities[entry.code]?.count > 0);
+/** Impacts financiers par nature : cinq montants séparés, jamais additionnés en un « gain potentiel ». */
+function ImpactCategories({ data, onPick }: { data: ItemAnalyticsData; onPick: (category: ImpactCategory) => void }) {
+  const summary = data.impact_summary;
+  if (!summary) return null;
+  const entries = IMPACT_CATEGORIES.filter((entry) => summary[entry.key]?.count > 0);
   if (!entries.length) return null;
   return (
-    <section aria-label="Gisements de profit" className="rounded-xl border bg-card p-3">
-      <h2 className="t-micro text-muted-foreground">Gisements de profit</h2>
-      <p className="t-meta text-muted-foreground">
-        Montants indépendants, qui peuvent se recouper : ne pas les additionner. ≈ = ordre de grandeur estimé.
-      </p>
-      <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+    <section aria-label="Impacts financiers" className="rounded-xl border bg-card p-3">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <h2 className="t-micro text-muted-foreground">Impacts financiers par nature</h2>
+        <InfoHint label="Lecture des impacts">
+          Cinq natures d’impact distinctes : une perte constatée, un capital immobilisé et une marge future n’ont ni la même nature
+          ni la même certitude. Leurs montants ne s’additionnent pas. Dans une même nature, un montant n’est compté qu’une fois
+          (les lots à risque sont retirés du stock dormant ou excédentaire).
+        </InfoHint>
+      </div>
+      <p className="t-meta text-muted-foreground">Ne pas additionner ces montants. ≈ = part estimée ou projetée.</p>
+      <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5">
         {entries.map((entry) => {
-          const value = data.opportunities[entry.code];
+          const value = summary[entry.key];
+          const estimated = value.estimated_amount > 0;
+          const fullyEstimated = estimated && Math.abs(value.estimated_amount - value.amount) < 0.5;
           return (
             <button
-              key={entry.code}
+              key={entry.key}
               type="button"
-              onClick={() => onPick(entry.code)}
-              className={cn("rounded-lg border border-hairline px-3 py-2 text-left transition-colors hover:border-brand-300 hover:bg-brand-50/50")}
+              onClick={() => onPick(entry.key)}
+              className="rounded-lg border border-hairline px-3 py-2 text-left transition-colors hover:border-brand-300 hover:bg-brand-50/50"
             >
               <p className="flex items-center justify-between gap-2 text-sm font-medium">
                 {entry.label}
@@ -449,13 +486,20 @@ function Opportunities({ data, onPick }: { data: ItemAnalyticsData; onPick: (ale
                 </span>
               </p>
               <p className="num text-lg font-semibold">
-                {entry.estimated ? "≈ " : ""}
+                {fullyEstimated ? "≈ " : ""}
                 {formatMoney(value.amount)}
               </p>
               <p className="t-meta text-muted-foreground">
-                {entry.hint}
-                {entry.current ? " · situation actuelle" : " · sur la période"}
+                {entry.hint} · {entry.nature}
               </p>
+              {estimated && !fullyEstimated && (
+                <p className="t-meta text-muted-foreground">dont ≈ {formatMoney(value.estimated_amount)} estimés</p>
+              )}
+              {value.tiers.urgent > 0 && (
+                <StatusBadge tone="danger" size="sm" className="mt-1">
+                  {value.tiers.urgent} urgent{value.tiers.urgent > 1 ? "s" : ""}
+                </StatusBadge>
+              )}
             </button>
           );
         })}

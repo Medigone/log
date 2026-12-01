@@ -1108,3 +1108,31 @@ class TestPilotageExpiryScope(unittest.TestCase):
 		read.assert_called_once_with("CO", {"A"})
 		self.assertEqual(result["buckets"]["d30"], 40)
 		self.assertEqual(sum(result["buckets"].values()), 40)
+
+
+class TestBenchmark(unittest.TestCase):
+	def test_benchmark_measures_sql_and_payload_without_writing(self):
+		from log import analytics_benchmark, item_analytics_ops
+
+		db = MagicMock()
+		db.sql.return_value = []
+
+		def endpoint(**_kwargs):
+			frappe.db.sql("select 1")
+			frappe.db.sql("select 2")
+			return {"items": [{"item_code": "A"}]}
+
+		with (
+			patch.object(frappe.local, "db", db, create=True),
+			patch.object(analytics_benchmark.frappe, "set_user"),
+			patch.object(analytics_benchmark, "nowdate", return_value=TODAY),
+			patch.object(item_analytics_ops, "get_item_analytics", side_effect=endpoint),
+			patch.object(item_analytics_ops, "get_customer_analytics", side_effect=endpoint),
+		):
+			report = analytics_benchmark.run(periods=[30], runs=2)
+		self.assertEqual([entry["endpoint"] for entry in report], ["articles", "clients"])
+		self.assertEqual(report[0]["queries"], 2)
+		self.assertEqual(report[0]["rows"], 1)
+		self.assertGreater(report[0]["json_bytes"], 0)
+		db.rollback.assert_called_once()
+		db.commit.assert_not_called()

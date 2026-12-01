@@ -72,6 +72,8 @@ const mocks = vi.hoisted(() => ({
   useItemAnalytics: vi.fn(),
   useCustomerAnalytics: vi.fn(),
   useItemAnalyticsDetail: vi.fn(),
+  useAnalyticsSettings: vi.fn(),
+  useSaveAnalyticsSettings: vi.fn(),
 }));
 
 vi.mock("@/shared/api/analytics", () => mocks);
@@ -103,8 +105,22 @@ const dormant = item({
   item_name: "Crème solaire",
   stock_qty: 40,
   stock_value: 52000,
-  alerts: [{ code: "dormant", tone: "danger", impact: 52000, value: 140 }],
+  alerts: [
+    {
+      code: "dormant",
+      tone: "danger",
+      impact: 52000,
+      impact_amount: 52000,
+      impact_category: "tied_capital",
+      value: 140,
+      basis: "observed",
+      confidence: "high",
+      severity: "planned",
+      calculation_basis: "Valeur du stock actuel, hors lots déjà comptés en capital menacé",
+    },
+  ],
   impact: 52000,
+  priority: { tier: "planned", rank: [2, false, -52000], code: "dormant", amount: 52000, reason: "À planifier : capital immobilisé sans vente · données fiables" },
 });
 const loss = item({
   item_code: "SAVON-3",
@@ -116,7 +132,7 @@ const loss = item({
   margin_rate: -0.25,
   abc: "C",
   quadrant: "poids_mort",
-  cost_status: "partial",
+  cost_status: "moderate",
   cost_estimated: true,
   cost_estimated_lines: 2,
   cost_estimated_share: 0.25,
@@ -128,10 +144,23 @@ const loss = item({
   stock_value: 1000,
   cover_days: 18,
   alerts: [
-    { code: "negative_margin", tone: "danger", impact: 1000, value: -0.25, estimated: true },
+    {
+      code: "negative_margin",
+      tone: "danger",
+      impact: 1000,
+      impact_amount: 1000,
+      impact_category: "realized_loss",
+      value: -0.25,
+      estimated: true,
+      basis: "estimated",
+      confidence: "medium",
+      severity: "priority",
+      calculation_basis: "CA livré - coût des ventes de la période",
+    },
     { code: "estimated_cost", tone: "neutral", impact: 0, value: 0.25 },
   ],
   impact: 1000,
+  priority: { tier: "priority", rank: [1, false, -1000], code: "negative_margin", amount: 1000, reason: "Prioritaire : perte constatée sur la période · estimation" },
 });
 
 const data: ItemAnalyticsData = {
@@ -163,7 +192,7 @@ const data: ItemAnalyticsData = {
       estimated_share: 0.027,
       estimated_amount: 1250,
       coverage: 0.973,
-      status: "partial",
+      status: "moderate",
       insufficient_items: 0,
     },
     discount_amount: 0,
@@ -178,8 +207,16 @@ const data: ItemAnalyticsData = {
     items_in_stock: 3,
     items_with_alerts: 2,
   },
+  impact_summary: {
+    realized_loss: { amount: 1000, estimated_amount: 1000, count: 1, tiers: { urgent: 0, priority: 1, planned: 0 } },
+    commercial_gap: { amount: 0, estimated_amount: 0, count: 0, tiers: { urgent: 0, priority: 0, planned: 0 } },
+    tied_capital: { amount: 52000, estimated_amount: 0, count: 1, tiers: { urgent: 0, priority: 0, planned: 1 } },
+    capital_at_risk: { amount: 0, estimated_amount: 0, count: 0, tiers: { urgent: 0, priority: 0, planned: 0 } },
+    future_margin: { amount: 0, estimated_amount: 0, count: 0, tiers: { urgent: 0, priority: 0, planned: 0 } },
+  },
   opportunities: {
     dormant: { amount: 52000, count: 1 },
+    expired: { amount: 0, count: 0 },
     overstock: { amount: 0, count: 0 },
     expiry: { amount: 0, count: 0 },
     negative_margin: { amount: 1000, count: 1 },
@@ -196,6 +233,26 @@ const data: ItemAnalyticsData = {
   items: [star, loss, dormant],
   filters: { item_groups: ["Laits infantiles"], brands: [], customers: [{ value: "CLI-1", label: "Pharmacie Centrale" }] },
 };
+
+const settingKeys = {
+  seuil_stock_dormant_jours: ["Stock dormant après (jours sans vente)", 90],
+  seuil_couverture_faible_jours: ["Couverture faible sous (jours)", 7],
+  seuil_surstock_jours: ["Surstock au-delà de (jours de couverture)", 120],
+  delai_reappro_defaut_jours: ["Délai de réapprovisionnement par défaut (jours)", 7],
+  seuil_remise_commerciale: ["Remise commerciale importante à partir de (%)", 10],
+  seuil_fiabilite_elevee: ["Fiabilité élevée sous (%)", 5],
+  seuil_fiabilite_insuffisante: ["Fiabilité insuffisante à partir de (%)", 20],
+  horizon_urgent_jours: ["Urgent : risque attendu sous (jours)", 7],
+  horizon_prioritaire_jours: ["Prioritaire : risque attendu sous (jours)", 30],
+} as const;
+type SettingKey = keyof typeof settingKeys;
+const settings = {
+  values: Object.fromEntries(Object.entries(settingKeys).map(([key, [, value]]) => [key, value])) as Record<SettingKey, number>,
+  defaults: Object.fromEntries(Object.entries(settingKeys).map(([key, [, value]]) => [key, value])) as Record<SettingKey, number>,
+  labels: Object.fromEntries(Object.entries(settingKeys).map(([key, [label]]) => [key, label])) as Record<SettingKey, string>,
+  expiry_days: 30,
+};
+const saveSettings = vi.fn();
 
 function renderPage() {
   return render(
@@ -243,24 +300,40 @@ describe("ItemAnalyticsPage", () => {
       isLoading: false,
     });
     mocks.useItemAnalyticsDetail.mockReset().mockReturnValue({ data: undefined, error: undefined, isLoading: true });
+    mocks.useAnalyticsSettings.mockReset().mockReturnValue({
+      data: { message: settings },
+      error: undefined,
+      isLoading: false,
+      mutate: vi.fn(),
+    });
+    mocks.useSaveAnalyticsSettings.mockReset().mockReturnValue({ loading: false, save: saveSettings.mockReset().mockResolvedValue(settings) });
   });
 
-  it("affiche les indicateurs, les gisements de profit et les actions prioritaires", () => {
+  it("affiche les indicateurs, les impacts par nature et les actions par priorité", () => {
     renderPage();
     const kpis = screen.getByRole("region", { name: "Indicateurs de rentabilité" });
     expect(within(kpis).getByText("Marge brute")).toBeInTheDocument();
     expect(within(kpis).getByText("+23 %")).toBeInTheDocument();
-    const opportunities = screen.getByRole("region", { name: "Gisements de profit" });
-    expect(within(opportunities).getByText("Stock dormant")).toBeInTheDocument();
-    expect(within(opportunities).queryByText("Surstock")).not.toBeInTheDocument();
+    const impacts = screen.getByRole("region", { name: "Impacts financiers" });
+    expect(within(impacts).getByText("Capital immobilisé")).toBeInTheDocument();
+    expect(within(impacts).getByText("Pertes réalisées")).toBeInTheDocument();
+    expect(within(impacts).queryByText("Capital menacé")).not.toBeInTheDocument();
+    expect(impacts).toHaveTextContent("Ne pas additionner ces montants");
+    // Aucun total général : 52 000 + 1 000 n'apparaît nulle part.
+    expect(impacts).not.toHaveTextContent(/53\s000/);
     const actions = screen.getByText("Actions prioritaires").closest("[data-slot=card]") as HTMLElement;
     const ranked = within(actions).getAllByRole("listitem");
-    expect(ranked[0]).toHaveTextContent("Crème solaire");
-    expect(ranked[0]).toHaveTextContent("140 j sans vente");
-    expect(ranked[1]).toHaveTextContent("Savon doux");
+    // Une perte constatée (prioritaire) passe avant un capital immobilisé plus élevé (à planifier).
+    expect(ranked[0]).toHaveTextContent("Savon doux");
+    expect(ranked[0]).toHaveTextContent("Prioritaire");
+    expect(ranked[0]).toHaveTextContent("Pourquoi : Prioritaire : perte constatée sur la période · estimation");
+    expect(ranked[0]).toHaveTextContent("≈");
+    expect(ranked[1]).toHaveTextContent("Crème solaire");
+    expect(ranked[1]).toHaveTextContent("À planifier");
+    expect(ranked[1]).toHaveTextContent("140 j sans vente");
   });
 
-  it("filtre les articles depuis un quadrant ou un gisement", async () => {
+  it("filtre les articles depuis un quadrant ou une nature d'impact", async () => {
     const user = userEvent.setup();
     renderPage();
     await user.click(screen.getByRole("button", { name: /Poids morts/ }));
@@ -269,7 +342,7 @@ describe("ItemAnalyticsPage", () => {
     expect(within(table).queryByText("Lait 1er âge")).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: "Décisions" }));
-    await user.click(within(screen.getByRole("region", { name: "Gisements de profit" })).getByRole("button", { name: /Stock dormant/ }));
+    await user.click(within(screen.getByRole("region", { name: "Impacts financiers" })).getByRole("button", { name: /Capital immobilisé/ }));
     const filtered = screen.getByRole("table", { name: "Analyse par article" });
     expect(within(filtered).getByText("Crème solaire")).toBeInTheDocument();
     expect(within(filtered).queryByText("Savon doux")).not.toBeInTheDocument();
@@ -348,7 +421,7 @@ describe("ItemAnalyticsPage", () => {
     const panel = within(dialog).getByRole("region", { name: "Fiabilité des coûts" });
     expect(panel).toHaveTextContent("Coûts estimés");
     expect(panel).toHaveTextContent("25 %");
-    expect(within(dialog).getByText(/perdus sur la période \(coûts en partie estimés\)/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/de perte estimée sur la période \(coûts en partie estimés\)/)).toBeInTheDocument();
   });
 
   it("indique les données de stock indisponibles et la revalorisation en attente", () => {
@@ -439,5 +512,80 @@ describe("ItemAnalyticsPage", () => {
     renderPage();
     expect(screen.getByRole("alert")).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Périmètre des données" })).not.toBeInTheDocument();
+  });
+  it("ouvre les paramètres et enregistre un seuil modifié", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(screen.getByRole("button", { name: /Paramètres/ }));
+    const dialog = screen.getByRole("dialog", { name: "Paramètres des analyses" });
+    expect(dialog).toHaveTextContent("Péremption proche : 30 jours");
+    const field = within(dialog).getByLabelText("Fiabilité insuffisante à partir de (%)");
+    await user.clear(field);
+    await user.type(field, "25");
+    await user.click(within(dialog).getByRole("button", { name: "Enregistrer" }));
+    expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({ seuil_fiabilite_insuffisante: 25, seuil_stock_dormant_jours: 90 }));
+    expect(screen.queryByRole("dialog", { name: "Paramètres des analyses" })).not.toBeInTheDocument();
+  });
+
+  it("détaille la disponibilité réelle et les lots à risque dans la fiche", async () => {
+    const withStock = {
+      ...star,
+      physical_qty: 60,
+      vehicle_qty: 10,
+      depot_qty: 50,
+      expired_qty: 4,
+      reserved_qty: 6,
+      open_order_qty: 8,
+      available_qty: 40,
+      net_available_qty: 38,
+      incoming_qty: 24,
+      lead_time_days: 7,
+      lead_time_source: "default" as const,
+      expiry_batches: [
+        { batch_no: "L1", warehouse: "Dépôt", qty: 20, expiry_date: "2099-01-01", days: 30, sellable_qty: 12, at_risk_qty: 8, evaluated: true, expired: false },
+      ],
+    };
+    mocks.useItemAnalytics.mockReturnValue({
+      data: { message: { ...data, items: [withStock, loss, dormant] } },
+      error: undefined,
+      isLoading: false,
+      isValidating: false,
+      mutate: vi.fn(),
+    });
+    mocks.useItemAnalyticsDetail.mockReturnValue({
+      data: {
+        message: {
+          item_code: "LAIT-1",
+          stock_uom: "N°",
+          unit_cost: 900,
+          list_price: null,
+          buying_price: null,
+          series: [],
+          customers: [],
+          customer_count: 0,
+          warehouses: [],
+          stock_as_of: "2026-10-05 14:32:00",
+          batches: [
+            { batch_no: "L1", warehouse: "Dépôt", in_vehicle: false, qty: 20, expiry_date: "2099-01-01" },
+            { batch_no: "L0", warehouse: "Camion 1", in_vehicle: true, qty: 2, expiry_date: "2020-01-01" },
+          ],
+        },
+      },
+      error: undefined,
+      isLoading: false,
+    });
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(screen.getByRole("tab", { name: "Articles" }));
+    await user.click(within(screen.getByRole("table", { name: "Analyse par article" })).getByText("Lait 1er âge"));
+    const dialog = screen.getByRole("dialog", { name: "Lait 1er âge" });
+    const availability = within(dialog).getByRole("region", { name: /Disponibilité actuelle/ });
+    expect(availability).toHaveTextContent(/Disponible net des commandes38/);
+    expect(availability).toHaveTextContent(/dont chargé en véhicules10/);
+    expect(availability).toHaveTextContent("7 j (par défaut)");
+    const lots = within(dialog).getByRole("region", { name: "Lots en stock" });
+    expect(lots).toHaveTextContent("≈ 8");
+    expect(lots).toHaveTextContent("Camion 1 · en véhicule");
+    expect(lots).toHaveTextContent("périmé");
   });
 });

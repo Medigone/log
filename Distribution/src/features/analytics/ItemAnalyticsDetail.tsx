@@ -19,8 +19,12 @@ import {
   formatPercent,
   formatRatio,
   marginIsEstimated,
+  CONFIDENCE,
+  IMPACT_CATEGORIES,
   primaryAction,
   QUADRANTS,
+  rankedAlerts,
+  TIERS,
 } from "@/features/analytics/analyticsShared";
 
 const MONTHS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
@@ -145,12 +149,29 @@ export function ItemAnalyticsDetail({
               )}
               {row.alerts.length > 0 && (
                 <ul className="flex flex-col gap-2">
-                  {row.alerts.map((alert) => (
-                    <li key={alert.code} className="flex flex-wrap items-center gap-2 text-sm">
-                      <StatusBadge tone={alert.tone} size="sm">{ALERT_LABELS[alert.code]}</StatusBadge>
-                      <span className="text-muted-foreground">{alertDetail(alert)}</span>
-                    </li>
-                  ))}
+                  {[...rankedAlerts(row), ...row.alerts.filter((alert) => alert.code === "estimated_cost")].map((alert) => {
+                    const category = IMPACT_CATEGORIES.find((entry) => entry.key === alert.impact_category);
+                    return (
+                      <li key={alert.code} className="flex flex-col gap-0.5 text-sm">
+                        <span className="flex flex-wrap items-center gap-2">
+                          {alert.severity && (
+                            <StatusBadge tone={TIERS[alert.severity].tone} size="sm" dot={false}>
+                              {TIERS[alert.severity].label}
+                            </StatusBadge>
+                          )}
+                          <StatusBadge tone={alert.tone} size="sm">{ALERT_LABELS[alert.code]}</StatusBadge>
+                          <span className="text-muted-foreground">{alertDetail(alert)}</span>
+                        </span>
+                        {(category || alert.calculation_basis) && (
+                          <span className="t-meta text-muted-foreground">
+                            {[category?.label, alert.confidence ? CONFIDENCE[alert.confidence] : null, alert.calculation_basis]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </section>
@@ -158,6 +179,8 @@ export function ItemAnalyticsDetail({
 
           <div className="grid gap-5 lg:grid-cols-2">
             <div className="flex flex-col gap-5">
+              {!customerScope && row.physical_qty != null && <AvailabilityPanel row={row} uom={uom} asOf={asOf} />}
+
               <Panel title="Prix et marge">
                 <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1.5 text-sm">
                   <Fact label="Prix moyen vendu" value={row.avg_price == null ? "—" : formatMoney(row.avg_price, { precise: true })} />
@@ -257,28 +280,7 @@ export function ItemAnalyticsDetail({
                     )}
                   </Panel>
 
-                  {detail.batches.length > 0 && (
-                    <Panel title="Lots en stock">
-                      <table className="w-full text-sm">
-                        <thead className="text-muted-foreground">
-                          <tr className="border-b">
-                            <th className="pb-1.5 text-left font-medium">Lot</th>
-                            <th className="pb-1.5 text-right font-medium">Quantité</th>
-                            <th className="pb-1.5 text-right font-medium">DLC</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {detail.batches.map((batch) => (
-                            <tr key={batch.batch_no} className="border-b border-hairline last:border-0">
-                              <td className="py-1.5 pr-3 text-muted-foreground">{batch.batch_no}</td>
-                              <td className="num py-1.5 text-right">{formatQuantity(batch.qty)}</td>
-                              <td className="num py-1.5 pl-3 text-right">{formatShortDate(batch.expiry_date ?? undefined)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </Panel>
-                  )}
+                  {detail.batches.length > 0 && <BatchesPanel row={row} batches={detail.batches} />}
                 </>
               ) : null}
             </div>
@@ -286,6 +288,91 @@ export function ItemAnalyticsDetail({
         </DialogBody>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** Position de stock actuelle : mêmes définitions que la saisie de commande (cf. `stock_position`). */
+function AvailabilityPanel({ row, uom, asOf }: { row: ItemAnalyticsRow; uom: string; asOf: string }) {
+  const qty = (value: number | null | undefined) => (value == null ? "—" : `${formatQuantity(value)} ${uom}`);
+  return (
+    <Panel title={`Disponibilité actuelle · au ${asOf}`}>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1.5 text-sm">
+        <Fact label="Stock physique (dépôts et véhicules)" value={qty(row.physical_qty)} />
+        <Fact label="dont chargé en véhicules" value={qty(row.vehicle_qty)} />
+        <Fact label="dont lots périmés au dépôt" value={qty(row.expired_qty)} />
+        <Fact label="Réservé pour des commandes" value={qty(row.reserved_qty)} />
+        <Fact label="Commandes clients en attente" value={qty(row.open_order_qty)} />
+        <Fact label="Disponible à la vente" value={qty(row.available_qty)} />
+        <Fact label="Disponible net des commandes" value={qty(row.net_available_qty)} />
+        <Fact label="Commandes fournisseurs à recevoir" value={qty(row.incoming_qty)} />
+        <Fact
+          label="Délai de réapprovisionnement"
+          value={row.lead_time_days == null ? "—" : `${row.lead_time_days} j${row.lead_time_source === "default" ? " (par défaut)" : ""}`}
+        />
+      </dl>
+      <p className="t-meta text-muted-foreground">
+        Disponible à la vente = dépôts, lots périmés exclus, moins les réservations. Disponible net = idem, moins toutes les
+        commandes en attente (réservées ou non). Le stock chargé en véhicule est déjà engagé en livraison.
+      </p>
+    </Panel>
+  );
+}
+
+/** Lots de la société par entrepôt ; quantité à risque selon le rythme de vente (FEFO) pour les dépôts. */
+function BatchesPanel({
+  row,
+  batches,
+}: {
+  row: ItemAnalyticsRow;
+  batches: Array<{ batch_no: string; qty: number; expiry_date: string | null; warehouse?: string; in_vehicle?: boolean }>;
+}) {
+  const risk = new Map((row.expiry_batches ?? []).map((batch) => [`${batch.batch_no}|${batch.warehouse}`, batch]));
+  const today = new Date().toLocaleDateString("en-CA");
+  return (
+    <Panel title="Lots en stock">
+      <table className="w-full text-sm">
+        <thead className="text-muted-foreground">
+          <tr className="border-b">
+            <th className="pb-1.5 text-left font-medium">Lot</th>
+            <th className="pb-1.5 text-right font-medium">Quantité</th>
+            <th className="pb-1.5 text-right font-medium">DLC</th>
+            <th className="pb-1.5 text-right font-medium">À risque</th>
+          </tr>
+        </thead>
+        <tbody>
+          {batches.map((batch) => {
+            const projected = risk.get(`${batch.batch_no}|${batch.warehouse}`);
+            const expired = batch.expiry_date != null && batch.expiry_date < today;
+            return (
+              <tr key={`${batch.batch_no}-${batch.warehouse}`} className="border-b border-hairline last:border-0">
+                <td className="py-1.5 pr-3 text-muted-foreground">
+                  {batch.batch_no}
+                  {batch.warehouse && <span className="block t-meta">{batch.warehouse}{batch.in_vehicle ? " · en véhicule" : ""}</span>}
+                </td>
+                <td className="num py-1.5 text-right">{formatQuantity(batch.qty)}</td>
+                <td className={cn("num py-1.5 pl-3 text-right", expired && "text-red-700")}>
+                  {formatShortDate(batch.expiry_date ?? undefined)}
+                  {expired && <span className="block t-meta">périmé</span>}
+                </td>
+                <td className="num py-1.5 pl-3 text-right">
+                  {expired
+                    ? formatQuantity(batch.qty)
+                    : projected
+                      ? projected.evaluated
+                        ? `≈ ${formatQuantity(projected.at_risk_qty)}`
+                        : "non évalué"
+                      : "—"}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <p className="t-meta text-muted-foreground">
+        À risque : quantité qui ne serait pas vendue avant la DLC au rythme moyen des ventes, en écoulant d’abord les lots les plus
+        courts et les réservations. Au-delà de 180 jours, le risque n’est pas évalué.
+      </p>
+    </Panel>
   );
 }
 

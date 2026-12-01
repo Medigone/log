@@ -15,8 +15,9 @@ Définitions (unité de stock) :
 - physique = Bin de tous les entrepôts de la société (véhicules compris) ;
 - véhicules = Bin des entrepôts véhicules / transit : marchandise chargée, engagée en livraison ;
 - dépôt vendable = physique - véhicules - lots périmés des dépôts ;
-- disponible à la vente = dépôt vendable - réservations ouvertes (même formule que la saisie de
-  commande, `stock_reservation.available_stock`) ;
+- disponible à la vente = dépôt vendable - réservations ouvertes (formule de la saisie de commande,
+  `stock_reservation.available_stock`, appliquée à tous les dépôts ; contrairement à elle, les lots
+  périmés sont exclus) ;
 - disponible net = dépôt vendable - max(commandes en attente, réservations) (même formule que
   `stock_reservation.stock_overview`) : les réservations font partie des commandes, jamais
   retranchées deux fois. La marchandise en préparation n'a pas quitté le dépôt et reste couverte

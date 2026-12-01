@@ -10,8 +10,10 @@ import {
   formatDelta,
   formatPercent,
   formatRatio,
+  itemRank,
   marginIsEstimated,
   QUADRANTS,
+  rankedAlerts,
 } from "@/features/analytics/analyticsShared";
 
 /** Rotation · GMROI ; « n.d. » quand l'historique de stock n'est pas exploitable. */
@@ -168,9 +170,13 @@ export function ItemAnalyticsTable({
       header: "Alertes",
       width: "170px",
       hideBelow: "md",
-      sortValue: (row) => row.impact,
+      // Tri croissant = ordre de priorité (palier, fiabilité, montant), comme les actions prioritaires.
+      sortValue: (row) => {
+        const [tier, weak, amount] = itemRank(row);
+        return tier * 1e15 + weak * 1e14 + amount;
+      },
       cell: (row) => {
-        const alerts = row.alerts.filter((alert) => alert.code !== "estimated_cost");
+        const alerts = rankedAlerts(row);
         if (!alerts.length) return <span className="text-muted-foreground">—</span>;
         return (
           <span className="flex flex-wrap gap-1">
