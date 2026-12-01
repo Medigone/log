@@ -81,7 +81,14 @@ describe("Pages de pilotage", () => {
         shortage: { lines: 6, orders: 3, value: 38500 },
         inventories: [{ name: "INV-1", title: "Inventaire rayon A", validated_at: "2026-10-01 10:00:00", lines: 50, gap_lines: 5, accuracy: 0.9, surplus: 1000, shortage: 4000, net: -3000 }],
         inventory_totals: { count: 1, surplus: 1000, shortage: 4000, net: -3000 },
-        expiry: { buckets: { expired: 500, d30: 2000, d60: 0, d90: 1000 }, items: [{ item_code: "LAIT-1", item_name: "Lait 1er âge", qty: 4, value: 500, next_expiry: "2026-09-30", days: -5 }] },
+        expiry: {
+          buckets: { expired: 500, d30: 2000, d60: 0, d90: 1000 },
+          unvalued: { lots: 1, qty: 3 },
+          items: [
+            { item_code: "LAIT-1", item_name: "Lait 1er âge", qty: 4, value: 500, next_expiry: "2026-09-30", days: -5 },
+            { item_code: "VITC-1", item_name: "Vitamine C", qty: 3, value: null, unvalued_qty: 3, next_expiry: "2026-10-20", days: 15 },
+          ],
+        },
       }),
     );
     mocks.useUncoveredReservations.mockReturnValue(
@@ -144,6 +151,14 @@ describe("Pages de pilotage", () => {
       "href",
       "/inventaires/INV-1",
     );
+  });
+
+  it("Préparation & stock : un lot sans coût connu est non estimable, pas à 0", () => {
+    renderPage(<StockOperationsPage />);
+    const table = screen.getByRole("table", { name: "Lots proches de la péremption" });
+    const row = within(table).getByText("Vitamine C").closest("tr") as HTMLElement;
+    expect(row).toHaveTextContent("Non estimable");
+    expect(screen.getByText(/1 lot\(s\) non estimable\(s\)/)).toBeInTheDocument();
   });
 
   it("Préparation & stock : réservations non couvertes par le stock vendable, en lecture seule", () => {

@@ -46,6 +46,29 @@ class TestExpiry(unittest.TestCase):
 		self.assertEqual((lait["item_code"], lait["qty"], lait["value"], lait["days"]), ("LAIT", 7, 600, -5))
 		self.assertEqual(result["items"][1]["item_code"], "VITC")
 
+	def test_unvalued_lots_are_kept_apart_and_estimates_flagged(self):
+		result = pl.expiry_exposure(
+			[
+				{"item": "LAIT", "qty": 2, "value": None, "expiry_date": "2026-09-30"},
+				{
+					"item": "LAIT",
+					"qty": 5,
+					"value": 500,
+					"value_source": "warehouse",
+					"expiry_date": "2026-10-20",
+				},
+				{"item": "VITC", "qty": 4, "value": None, "expiry_date": "2026-12-20"},
+				{"item": "SAVON", "qty": 1, "value": 30, "value_source": "item", "expiry_date": "2026-12-01"},
+			],
+			TODAY,
+		)
+		self.assertEqual(result["buckets"], {"expired": 0, "d30": 500, "d60": 30, "d90": 0})
+		self.assertEqual(result["unvalued"], {"lots": 2, "qty": 6})
+		items = {row["item_code"]: row for row in result["items"]}
+		self.assertEqual((items["LAIT"]["value"], items["LAIT"]["unvalued_qty"]), (500, 2))
+		self.assertIsNone(items["VITC"]["value"])
+		self.assertTrue(items["SAVON"]["estimated"])
+
 
 class TestDelivery(unittest.TestCase):
 	def test_outcomes_and_first_attempt(self):

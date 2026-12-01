@@ -130,8 +130,21 @@ export interface StockOperations {
   inventories: InventoryGap[];
   inventory_totals: { count: number; surplus: number; shortage: number; net: number };
   expiry: {
+    /** Montants des lots valorisables uniquement (lot, coût de l'entrepôt, ou fiche article en estimation). */
     buckets: { expired: number; d30: number; d60: number; d90: number };
-    items: Array<{ item_code: string; item_name: string; qty: number; value: number; next_expiry: string; days: number }>;
+    /** Lots sans aucun coût connu : non estimables, exclus des montants. */
+    unvalued?: { lots: number; qty: number };
+    items: Array<{
+      item_code: string;
+      item_name: string;
+      qty: number;
+      /** null : non estimable (aucun coût connu pour les lots de l'article). */
+      value: number | null;
+      unvalued_qty?: number;
+      estimated?: boolean;
+      next_expiry: string;
+      days: number;
+    }>;
   };
 }
 

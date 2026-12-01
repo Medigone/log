@@ -86,25 +86,27 @@ def batch_balances(company, item_codes) -> list[dict]:
 	values = {"company": company, "items": tuple(codes)}
 	bundled = frappe.db.sql(
 		"""
-		select sle.item_code, sbe.batch_no, sbe.warehouse, sum(sbe.qty) as qty, b.expiry_date
+		select sle.item_code, sbe.batch_no, sbe.warehouse, sum(sbe.qty) as qty, b.expiry_date,
+			sum(sbe.stock_value_difference) as value, b.use_batchwise_valuation as batchwise
 		from `tabStock Ledger Entry` sle
 		join `tabSerial and Batch Entry` sbe on sbe.parent = sle.serial_and_batch_bundle
 		join `tabBatch` b on b.name = sbe.batch_no
 		where sle.is_cancelled = 0 and sle.company = %(company)s and sle.item_code in %(items)s
 			and b.expiry_date is not null
-		group by sle.item_code, sbe.batch_no, sbe.warehouse, b.expiry_date
+		group by sle.item_code, sbe.batch_no, sbe.warehouse, b.expiry_date, b.use_batchwise_valuation
 		""",
 		values,
 		as_dict=True,
 	)
 	legacy = frappe.db.sql(
 		"""
-		select sle.item_code, sle.batch_no, sle.warehouse, sum(sle.actual_qty) as qty, b.expiry_date
+		select sle.item_code, sle.batch_no, sle.warehouse, sum(sle.actual_qty) as qty, b.expiry_date,
+			sum(sle.stock_value_difference) as value, b.use_batchwise_valuation as batchwise
 		from `tabStock Ledger Entry` sle
 		join `tabBatch` b on b.name = sle.batch_no
 		where sle.is_cancelled = 0 and sle.company = %(company)s and sle.item_code in %(items)s
 			and coalesce(sle.serial_and_batch_bundle, '') = '' and b.expiry_date is not null
-		group by sle.item_code, sle.batch_no, sle.warehouse, b.expiry_date
+		group by sle.item_code, sle.batch_no, sle.warehouse, b.expiry_date, b.use_batchwise_valuation
 		""",
 		values,
 		as_dict=True,
@@ -124,11 +126,19 @@ def merge_batch_movements(rows) -> list[dict]:
 				"batch_no": row["batch_no"],
 				"warehouse": row["warehouse"],
 				"qty": 0.0,
+				"value": 0.0,
+				"batchwise": bool(cint(row.get("batchwise"))),
 				"expiry_date": str(getdate(row["expiry_date"])),
 			},
 		)
 		entry["qty"] += flt(row["qty"])
-	return [{**row, "qty": round(row["qty"], 6)} for row in merged.values() if round(row["qty"], 6) > 0]
+		# Valeur du lot : significative seulement en valorisation par lot (`use_batchwise_valuation`).
+		entry["value"] += flt(row.get("value"))
+	return [
+		{**row, "qty": round(row["qty"], 6), "value": round(row["value"], 6)}
+		for row in merged.values()
+		if round(row["qty"], 6) > 0
+	]
 
 
 def items_with_expiring_batches(limit_date, item_codes=None) -> set[str]:

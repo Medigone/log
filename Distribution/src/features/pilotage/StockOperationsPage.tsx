@@ -61,7 +61,24 @@ const expiryColumns: Array<DataTableColumn<ExpiryRow>> = [
     ),
   },
   { id: "qty", header: "Qté", width: "80px", align: "right", numeric: true, sortValue: (row) => row.qty, cell: (row) => row.qty.toLocaleString("fr-FR") },
-  { id: "value", header: "Valeur", width: "120px", align: "right", numeric: true, sortValue: (row) => row.value, cell: (row) => formatMoney(row.value) },
+  {
+    id: "value",
+    header: "Valeur",
+    width: "140px",
+    align: "right",
+    numeric: true,
+    sortValue: (row) => row.value ?? -1,
+    cell: (row) =>
+      row.value == null ? (
+        <span className="text-muted-foreground" title="Aucun coût connu pour ces lots">Non estimable</span>
+      ) : (
+        <span title={row.estimated ? "Estimée au coût de la fiche article" : undefined}>
+          {row.estimated ? "≈ " : ""}
+          {formatMoney(row.value)}
+          {row.unvalued_qty ? <span className="block t-meta text-muted-foreground">+ {row.unvalued_qty} u. non estimables</span> : null}
+        </span>
+      ),
+  },
   {
     id: "expiry",
     header: "Péremption",
@@ -125,12 +142,18 @@ export function StockOperationsPage() {
           tone={expiry?.expired ? "danger" : atRisk ? "warning" : "neutral"}
           label="Stock à risque de péremption"
           value={expiry ? formatMoney(atRisk) : "—"}
-          hint={expiry ? `dont périmé ${formatMoney(expiry.expired)} · 90 prochains jours` : undefined}
+          hint={
+            expiry
+              ? `dont périmé ${formatMoney(expiry.expired)} · 90 prochains jours${
+                  result?.expiry.unvalued?.lots ? ` · ${result.expiry.unvalued.lots} lot(s) non estimable(s)` : ""
+                }`
+              : undefined
+          }
         />
       </section>
 
       <div className="grid gap-3 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]">
-        <Panel title="Péremption" hint="valeur au coût du stock">
+        <Panel title="Péremption" hint="valeur du lot, sinon coût du stock de l’entrepôt">
           <BarList
             empty="Aucun lot ne périme dans les 90 jours."
             rows={

@@ -404,38 +404,43 @@ def get_delivery_performance(from_date=None, to_date=None):
 
 
 def _expiry(today) -> dict:
-	"""Lots de la société (dépôts et véhicules) expirant sous l'horizon, valorisés au coût article.
+	"""Lots de la société (dépôts et véhicules) expirant sous l'horizon, valorisés par
+	`stock_sellable.lot_valuation` : valeur du lot, sinon coût du stock de l'entrepôt, sinon coût de la
+	fiche article (estimation) ; non estimable à défaut. Quantités par entrepôt (Stock Ledger)."""
+	from log.stock_sellable import lot_valuation, warehouse_valuation_rates
 
-	Quantités par entrepôt de la société (Stock Ledger), comme Analyses : `Batch.batch_qty` est global.
-	"""
 	company = _default_company()
 	candidates = sp.items_with_expiring_batches(
 		add_days(today, EXPIRY_HORIZON_DAYS), sp.items_in_stock(company)
 	)
 	limit = getdate(add_days(today, EXPIRY_HORIZON_DAYS))
 	balances = [row for row in sp.batch_balances(company, candidates) if getdate(row["expiry_date"]) <= limit]
+	codes = sorted({row["item_code"] for row in balances})
 	items = (
 		{
 			row.name: row
 			for row in frappe.get_all(
-				"Item",
-				filters={"name": ["in", sorted({row["item_code"] for row in balances})]},
-				fields=["name", "item_name", "valuation_rate"],
+				"Item", filters={"name": ["in", codes]}, fields=["name", "item_name", "valuation_rate"]
 			)
 		}
 		if balances
 		else {}
 	)
-	batches = [
-		{
-			"item": row["item_code"],
-			"item_name": (items.get(row["item_code"]) or {}).get("item_name"),
-			"qty": row["qty"],
-			"expiry_date": row["expiry_date"],
-			"value": row["qty"] * flt((items.get(row["item_code"]) or {}).get("valuation_rate")),
-		}
-		for row in balances
-	]
+	rates = warehouse_valuation_rates(codes, {row["warehouse"] for row in balances})
+	item_rates = {code: flt(row.valuation_rate) for code, row in items.items()}
+	batches = []
+	for row in balances:
+		value, source = lot_valuation(row, rates, item_rates)
+		batches.append(
+			{
+				"item": row["item_code"],
+				"item_name": (items.get(row["item_code"]) or {}).get("item_name"),
+				"qty": row["qty"],
+				"expiry_date": row["expiry_date"],
+				"value": value,
+				"value_source": source,
+			}
+		)
 	return pl.expiry_exposure(batches, today)
 
 

@@ -158,6 +158,48 @@ def company_sellable_qty(item_codes, company, today=None) -> dict[str, float]:
 	}
 
 
+# --- Valorisation des lots ---------------------------------------------------------------------------
+
+VALUATION_SOURCES = ("lot", "warehouse", "item")
+
+
+def warehouse_valuation_rates(item_codes, warehouses) -> dict[tuple[str, str], float]:
+	"""Coût unitaire du stock par (article, entrepôt) : valeur / quantité du Bin (moyenne pondérée)."""
+	rows = frappe.get_all(
+		"Bin",
+		filters={
+			"item_code": ["in", sorted(set(item_codes)) or [""]],
+			"warehouse": ["in", sorted(set(warehouses)) or [""]],
+		},
+		fields=["item_code", "warehouse", "actual_qty", "stock_value"],
+	)
+	return {
+		(row.item_code, row.warehouse): flt(row.stock_value) / flt(row.actual_qty)
+		for row in rows
+		if flt(row.actual_qty) > 0 and flt(row.stock_value) > 0
+	}
+
+
+def lot_valuation(lot, warehouse_rates, item_rates) -> tuple[float | None, str | None]:
+	"""(valeur, source) d'un solde de lot, dans l'ordre de fiabilité :
+
+	1. `lot` : valeur réelle du lot (somme des écarts de valeur), si le lot est valorisé par lot ;
+	2. `warehouse` : coût unitaire du stock de l'article dans l'entrepôt du lot (Bin) ;
+	3. `item` : valorisation de la fiche article, en dernier recours (estimation) ;
+	sinon (None, None) : non estimable, jamais un montant nul trompeur.
+	"""
+	qty = flt(lot.get("qty"))
+	if lot.get("batchwise") and flt(lot.get("value")) > 0:
+		return round(flt(lot["value"]), 2), "lot"
+	rate = flt(warehouse_rates.get((lot.get("item_code"), lot.get("warehouse"))))
+	if rate > 0:
+		return round(qty * rate, 2), "warehouse"
+	rate = flt(item_rates.get(lot.get("item_code")))
+	if rate > 0:
+		return round(qty * rate, 2), "item"
+	return None, None
+
+
 # --- Réservations non couvertes (rapport en lecture seule) ----------------------------------------
 
 

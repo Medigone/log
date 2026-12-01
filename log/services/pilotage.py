@@ -207,15 +207,20 @@ def expiry_exposure(batches, today, *, limit: int = 20) -> dict:
 	"""Valeur à risque par échéance de DLC, lot par lot, et liste par article (plus proche DLC d'abord).
 
 	Chaque lot tombe dans sa propre tranche : un lot périmé ne masque pas les lots à 30/60/90 jours.
+	Un lot sans valeur (`value` None, non estimable) n'est compté dans aucun montant : sa quantité est
+	reportée à part (`unvalued_qty`), et l'article affiche une valeur partielle ou non estimable.
+	`value_source` « item » (fiche article) signale une estimation.
 	"""
 	today = getdate(today)
 	buckets = {"expired": 0.0, "d30": 0.0, "d60": 0.0, "d90": 0.0}
+	unvalued = {"lots": 0, "qty": 0.0}
 	items: dict[str, dict] = {}
 	for row in batches:
 		expiry = getdate(row.get("expiry_date"))
 		days = (expiry - today).days
 		key = "expired" if days < 0 else "d30" if days <= 30 else "d60" if days <= 60 else "d90"
-		value = flt(row.get("value"))
+		known = row.get("value") is not None
+		value = flt(row.get("value")) if known else 0.0
 		buckets[key] += value
 		item = items.setdefault(
 			row.get("item"),
@@ -224,18 +229,28 @@ def expiry_exposure(batches, today, *, limit: int = 20) -> dict:
 				"item_name": row.get("item_name") or row.get("item"),
 				"qty": 0.0,
 				"value": 0.0,
+				"unvalued_qty": 0.0,
+				"estimated": False,
 				"next_expiry": str(expiry),
 				"days": days,
 			},
 		)
 		item["qty"] += flt(row.get("qty"))
 		item["value"] += value
+		if not known:
+			item["unvalued_qty"] += flt(row.get("qty"))
+			unvalued["lots"] += 1
+			unvalued["qty"] += flt(row.get("qty"))
+		elif row.get("value_source") == "item":
+			item["estimated"] = True
 		if days < item["days"]:
 			item["next_expiry"], item["days"] = str(expiry), days
 	for item in items.values():
-		item["value"] = money(item["value"])
+		# Aucune valeur connue : non estimable (None), et non pas 0.
+		item["value"] = None if item["unvalued_qty"] >= item["qty"] - 1e-9 else money(item["value"])
 	return {
 		"buckets": {key: money(value) for key, value in buckets.items()},
+		"unvalued": {"lots": unvalued["lots"], "qty": round(unvalued["qty"], 3)},
 		"items": sorted(items.values(), key=lambda row: row["days"])[:limit],
 	}
 

@@ -1353,6 +1353,7 @@ class TestPilotageExpiryScope(unittest.TestCase):
 				"get_all",
 				return_value=[frappe._dict(name="A", item_name="Article A", valuation_rate=10)],
 			),
+			patch.object(stock_sellable, "warehouse_valuation_rates", return_value={}),
 		):
 			result = pilotage_ops._expiry(TODAY)
 		read.assert_called_once_with("CO", {"A"})
@@ -1407,3 +1408,84 @@ class TestSingleRiskPerItem(unittest.TestCase):
 		self.assertEqual(sorted(codes), ["dormant", "expired", "expiry"])
 		self.assertEqual(row["impact"], row["priority"]["amount"])
 		self.assertEqual(row["priority"]["code"], "expired")
+
+
+class TestLotValuation(unittest.TestCase):
+	"""Pilotage > Péremption : valeur du lot, sinon coût de l'entrepôt, sinon fiche article, sinon rien."""
+
+	def lot(self, **values):
+		return {"item_code": "A", "warehouse": "Dépôt", "qty": 10, "value": 0, "batchwise": False, **values}
+
+	def test_batchwise_lot_uses_its_own_value(self):
+		self.assertEqual(
+			stock_sellable.lot_valuation(
+				self.lot(batchwise=True, value=730), {("A", "Dépôt"): 50}, {"A": 40}
+			),
+			(730, "lot"),
+		)
+
+	def test_moving_average_lot_uses_the_warehouse_stock_cost(self):
+		# Lot non valorisé par lot : la somme de ses écarts de valeur n'est pas sa valeur.
+		self.assertEqual(
+			stock_sellable.lot_valuation(self.lot(value=999), {("A", "Dépôt"): 50}, {"A": 40}),
+			(500, "warehouse"),
+		)
+
+	def test_item_cost_is_a_documented_last_resort(self):
+		self.assertEqual(stock_sellable.lot_valuation(self.lot(), {}, {"A": 40}), (400, "item"))
+
+	def test_no_known_cost_is_not_a_zero(self):
+		self.assertEqual(stock_sellable.lot_valuation(self.lot(), {}, {"A": 0}), (None, None))
+
+	def test_warehouse_rate_is_stock_value_over_quantity_per_warehouse(self):
+		rows = [
+			frappe._dict(item_code="A", warehouse="Dépôt", actual_qty=10, stock_value=500),
+			frappe._dict(item_code="A", warehouse="Camion", actual_qty=0, stock_value=0),
+		]
+		with patch.object(stock_sellable.frappe, "get_all", return_value=rows):
+			self.assertEqual(
+				stock_sellable.warehouse_valuation_rates(["A"], ["Dépôt", "Camion"]), {("A", "Dépôt"): 50}
+			)
+
+	def test_pilotage_no_longer_shows_a_misleading_zero(self):
+		from log import pilotage_ops
+
+		balances = [
+			{
+				"item_code": "A",
+				"batch_no": "L1",
+				"warehouse": "Dépôt",
+				"qty": 4,
+				"expiry_date": "2026-09-20",
+				"value": 0,
+				"batchwise": False,
+			},
+			{
+				"item_code": "B",
+				"batch_no": "L2",
+				"warehouse": "Dépôt",
+				"qty": 6,
+				"expiry_date": "2026-10-20",
+				"value": 0,
+				"batchwise": False,
+			},
+		]
+		items = [
+			frappe._dict(name="A", item_name="Article A", valuation_rate=0),
+			frappe._dict(name="B", item_name="Article B", valuation_rate=0),
+		]
+		with (
+			patch.object(pilotage_ops, "_default_company", return_value="CO"),
+			patch.object(stock_position, "items_in_stock", return_value={"A", "B"}),
+			patch.object(stock_position, "items_with_expiring_batches", return_value={"A", "B"}),
+			patch.object(stock_position, "batch_balances", return_value=balances),
+			patch.object(pilotage_ops.frappe, "get_all", return_value=items),
+			# Fiche article à 0 mais stock valorisé dans l'entrepôt pour A ; rien pour B.
+			patch.object(stock_sellable, "warehouse_valuation_rates", return_value={("A", "Dépôt"): 25}),
+		):
+			result = pilotage_ops._expiry(TODAY)
+		by_item = {row["item_code"]: row for row in result["items"]}
+		self.assertEqual(by_item["A"]["value"], 100)
+		self.assertIsNone(by_item["B"]["value"])
+		self.assertEqual(result["buckets"]["expired"], 100)
+		self.assertEqual(result["unvalued"], {"lots": 1, "qty": 6})

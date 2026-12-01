@@ -277,6 +277,9 @@ def _scenario():
 	)
 	stock_ops = pilotage_ops.get_stock_operations(start, today)
 	check("Pilotage : lot périmé listé", item in [i["item_code"] for i in stock_ops["expiry"]["items"]], True)
+	lot_value = next(i["value"] for i in stock_ops["expiry"]["items"] if i["item_code"] == item)
+	# Fiche article sans valorisation : les lots sont valorisés au coût du stock de l'entrepôt.
+	check("Pilotage : lots valorisés au coût de l'entrepôt (pas 0)", lot_value is not None and lot_value > 0, True)
 	check(
 		"Pilotage : rapport non couvert (structure)",
 		sorted(pilotage_ops.get_uncovered_reservations()["totals"]),
