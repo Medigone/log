@@ -56,7 +56,7 @@ PROMO_LINE = "(dni.is_free_item = 1 or coalesce(dni.pricing_rules, '') != '')"
 SALES_COLUMNS = f"""
 	sum(dni.stock_qty) as qty,
 	sum(dni.base_net_amount) as revenue,
-	count(*) as lines,
+	count(*) as `lines`,
 	sum(abs(dni.base_net_amount)) as gross_revenue,
 	sum(case when {KNOWN_COST} then dni.incoming_rate * dni.stock_qty else 0 end) as known_cost,
 	sum(case when {KNOWN_COST} then 0 else dni.stock_qty end) as unknown_qty,
