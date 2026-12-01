@@ -3,8 +3,9 @@
 
 """Aide à la décision (responsable) : rentabilité, rotation et stock par article et par client.
 
-Ventes = lignes des BL validés (retours inclus, en négatif) : CA HT `base_net_amount`, coût `incoming_rate`.
-Stock = Bin des entrepôts de la société (véhicules compris). Les calculs sont dans `log.services.item_analytics`.
+Ventes = lignes des BL validés (retours inclus, en négatif) : CA livré HT `base_net_amount` (et non CA facturé),
+coût `incoming_rate`. Stock actuel = Bin des entrepôts de la société (véhicules compris) ; stock moyen de la
+période = Bin reconstitué à rebours avec le Stock Ledger. Les calculs sont dans `log.services.item_analytics`.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from datetime import timedelta
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, cint, cstr, flt, getdate, nowdate
+from frappe.utils import add_days, cint, cstr, flt, getdate, now_datetime, nowdate
 
 from log.api.distribution import MANAGER_ROLES, _require
 from log.catalog_ops import _price_by_item
@@ -42,12 +43,40 @@ def _text(value) -> str | None:
 # --- Lectures -----------------------------------------------------------------
 
 
-SALES_COLUMNS = """
+# Coût connu : `incoming_rate` renseigné, ou valorisation nulle explicitement autorisée sur la ligne.
+KNOWN_COST = "(dni.incoming_rate > 0 or dni.allow_zero_valuation_rate = 1)"
+# Tarif historique : celui enregistré sur la ligne (devise société, par unité de la ligne).
+HAS_LIST_PRICE = "dni.base_price_list_rate > 0"
+PROMO_LINE = "(dni.is_free_item = 1 or coalesce(dni.pricing_rules, '') != '')"
+
+SALES_COLUMNS = f"""
 	sum(dni.stock_qty) as qty,
 	sum(dni.base_net_amount) as revenue,
-	sum(case when dni.incoming_rate > 0 then dni.incoming_rate * dni.stock_qty else 0 end) as known_cost,
-	sum(case when dni.incoming_rate > 0 then 0 else dni.stock_qty end) as unknown_qty
+	count(*) as lines,
+	sum(abs(dni.base_net_amount)) as gross_revenue,
+	sum(case when {KNOWN_COST} then dni.incoming_rate * dni.stock_qty else 0 end) as known_cost,
+	sum(case when {KNOWN_COST} then 0 else dni.stock_qty end) as unknown_qty,
+	sum(case when {KNOWN_COST} then 0 else 1 end) as unknown_lines,
+	sum(case when {KNOWN_COST} then 0 else abs(dni.base_net_amount) end) as unknown_revenue,
+	sum(case when {HAS_LIST_PRICE} then dni.base_price_list_rate * dni.qty else 0 end) as list_amount,
+	sum(case when {HAS_LIST_PRICE} then dni.base_net_amount else 0 end) as priced_revenue,
+	sum(case when {HAS_LIST_PRICE} and {PROMO_LINE}
+		then dni.base_price_list_rate * dni.qty - dni.base_net_amount else 0 end) as promo_discount
 """
+SALES_FIELDS = (
+	"qty",
+	"revenue",
+	"lines",
+	"gross_revenue",
+	"known_cost",
+	"unknown_qty",
+	"unknown_lines",
+	"unknown_revenue",
+	"list_amount",
+	"priced_revenue",
+	"promo_discount",
+	"deliveries",
+)
 
 
 def _sales_rows(company, from_date, to_date, customer=None, item_code=None) -> list:
@@ -105,6 +134,47 @@ def _stock(company) -> dict[str, dict]:
 	return {row.item_code: {"qty": flt(row.qty), "value": flt(row.value)} for row in rows}
 
 
+def _stock_movements(company, from_date, to_date) -> dict[str, dict]:
+	"""Variations du Stock Ledger depuis le début de période, par article (cf. `ia.stock_average`).
+
+	Une seule agrégation, sans parcourir l'historique antérieur : le stock d'ouverture se déduit du Bin.
+	"""
+	values = {
+		"company": company,
+		"from_date": from_date,
+		"to_date": to_date,
+		"days": ia.period_days(from_date, to_date),
+	}
+	rows = frappe.db.sql(
+		"""
+		select sle.item_code,
+			sum(sle.stock_value_difference) as value_since,
+			sum(sle.actual_qty) as qty_since,
+			sum(case when sle.posting_date > %(to_date)s then sle.stock_value_difference else 0 end) as value_after,
+			sum(case when sle.posting_date > %(to_date)s then sle.actual_qty else 0 end) as qty_after,
+			sum(sle.stock_value_difference * least(datediff(sle.posting_date, %(from_date)s), %(days)s)) as value_weight,
+			sum(sle.actual_qty * least(datediff(sle.posting_date, %(from_date)s), %(days)s)) as qty_weight
+		from `tabStock Ledger Entry` sle
+		join `tabWarehouse` w on w.name = sle.warehouse
+		where sle.is_cancelled = 0 and w.company = %(company)s and sle.posting_date >= %(from_date)s
+		group by sle.item_code
+		""",
+		values,
+		as_dict=True,
+	)
+	return {row.item_code: row for row in rows}
+
+
+def _valuation_pending(company) -> bool:
+	"""Revalorisation du stock en attente ou en échec : coûts et valeurs de stock peuvent encore bouger."""
+	return bool(
+		frappe.db.exists(
+			"Repost Item Valuation",
+			{"company": company, "docstatus": 1, "status": ["in", ["Queued", "In Progress", "Failed"]]},
+		)
+	)
+
+
 def _expiring(limit_date) -> dict[str, dict]:
 	"""Lots en stock dont la DLC tombe avant `limit_date` (périmés compris)."""
 	rows = frappe.db.sql(
@@ -154,7 +224,7 @@ def _by_item(rows) -> dict[str, dict]:
 	result: dict[str, dict] = defaultdict(lambda: defaultdict(float))
 	for row in rows:
 		entry = result[row.item_code]
-		for field in ("qty", "revenue", "known_cost", "unknown_qty", "deliveries"):
+		for field in SALES_FIELDS:
 			entry[field] += flt(row.get(field))
 		if flt(row.qty) > 0:
 			entry["customers"] += 1
@@ -175,8 +245,11 @@ def _filter_options(sales_rows) -> dict:
 	}
 
 
-def _analysis(from_date, to_date, item_group=None, brand=None, customer=None) -> dict:
-	"""Contexte commun : métriques par article ; `all_sales` reste non filtré pour proposer tous les clients."""
+def _analysis(from_date, to_date, item_group=None, brand=None, customer=None, stock_history=True) -> dict:
+	"""Contexte commun : métriques par article ; `all_sales` reste non filtré pour proposer tous les clients.
+
+	`stock_history=False` évite la lecture du Stock Ledger quand rotation et GMROI ne servent pas.
+	"""
 	company = _default_company()
 	from_date, to_date = _period(from_date, to_date)
 	prev_from, prev_to = ia.previous_period(from_date, to_date)
@@ -189,11 +262,16 @@ def _analysis(from_date, to_date, item_group=None, brand=None, customer=None) ->
 	previous_rows = [row for row in all_previous if not customer or row.customer == customer]
 	stock = _stock(company)
 	expiry = _expiring(add_days(today, expiry_threshold_days()))
+	# Sous filtre client, rotation et GMROI ne sont pas calculés : inutile de lire le Stock Ledger.
+	with_history = stock_history and not customer
+	movements = _stock_movements(company, from_date, to_date) if with_history else {}
 
 	codes = {row.item_code for row in sales_rows} | {row.item_code for row in previous_rows}
 	if not customer:
 		codes |= {code for code, entry in stock.items() if entry["qty"] > 0}
 		codes |= set(expiry)
+		# Articles stockés pendant la période mais épuisés depuis : ils comptent dans le stock moyen.
+		codes |= set(movements)
 	items = _items(codes, item_group, brand)
 	selling = _price_by_item(items, _selling_price_list())
 	buying = _price_by_item(items, _buying_price_list())
@@ -212,6 +290,10 @@ def _analysis(from_date, to_date, item_group=None, brand=None, customer=None) ->
 			expiry=expiry.get(code),
 			list_price=selling.get(code),
 			buying_price=buying.get(code),
+			stock_history=ia.stock_average(stock.get(code), movements.get(code), days=days)
+			if with_history
+			else None,
+			customer_scope=bool(customer),
 		)
 		for code, item in items.items()
 	]
@@ -220,11 +302,20 @@ def _analysis(from_date, to_date, item_group=None, brand=None, customer=None) ->
 		"period": {"from_date": from_date, "to_date": to_date, "days": days},
 		"previous_period": {"from_date": prev_from, "to_date": prev_to},
 		"today": today,
+		"stock": _stock_context(company),
 		"items": rows,
 		"item_index": items,
 		"sales_rows": [row for row in sales_rows if row.item_code in items],
 		"previous_rows": [row for row in previous_rows if row.item_code in items],
 		"all_sales": all_sales,
+	}
+
+
+def _stock_context(company) -> dict:
+	"""Date de référence des données de stock (situation actuelle) et fiabilité de la valorisation."""
+	return {
+		"as_of": str(now_datetime().replace(microsecond=0)),
+		"valuation_pending": _valuation_pending(company),
 	}
 
 
@@ -263,7 +354,8 @@ def get_item_analytics(
 		"previous_period": data["previous_period"],
 		"customer": customer,
 		"thresholds": {**thresholds, "expiry_days": expiry_threshold_days(), "matrix": matrix},
-		"totals": ia.totals(rows, days=days),
+		"stock": data["stock"],
+		"totals": ia.totals(rows, days=days, customer_scope=bool(customer)),
 		"opportunities": ia.profit_opportunities(rows),
 		"quadrants": ia.quadrant_summary(rows),
 		"items": rows,
@@ -278,8 +370,8 @@ def _cost_now(metrics_by_item, code) -> float:
 def _customer_lines(rows, metrics_by_item) -> dict[str, list[dict]]:
 	result: dict[str, list[dict]] = defaultdict(list)
 	for row in rows:
-		cost, _estimated = ia.sales_cost(
-			row.known_cost, row.unknown_qty, _cost_now(metrics_by_item, row.item_code)
+		cost, estimated = ia.sales_cost(
+			row.known_cost, row.unknown_qty, _cost_now(metrics_by_item, row.item_code), row.unknown_lines
 		)
 		result[row.customer].append(
 			{
@@ -289,6 +381,7 @@ def _customer_lines(rows, metrics_by_item) -> dict[str, list[dict]]:
 				"revenue": flt(row.revenue),
 				"cost": cost,
 				"margin": flt(row.revenue) - cost,
+				"cost_estimated": estimated,
 			}
 		)
 	return result
@@ -321,7 +414,7 @@ def _customer_activity(company, from_date, to_date, item_codes=None) -> dict[str
 def get_customer_analytics(from_date=None, to_date=None, item_group=None, brand=None):
 	_require(MANAGER_ROLES)
 	item_group, brand = _text(item_group), _text(brand)
-	data = _analysis(from_date, to_date, item_group, brand)
+	data = _analysis(from_date, to_date, item_group, brand, stock_history=False)
 	metrics = {row["item_code"]: row for row in data["items"]}
 	current = _customer_lines(data["sales_rows"], metrics)
 	previous = _customer_lines(data["previous_rows"], metrics)
@@ -400,19 +493,20 @@ def get_item_analytics_detail(item_code, from_date=None, to_date=None):
 	)
 	series = []
 	for row in months:
-		cost, _estimated = ia.sales_cost(row.known_cost, row.unknown_qty, cost_now)
+		cost, estimated = ia.sales_cost(row.known_cost, row.unknown_qty, cost_now, row.unknown_lines)
 		series.append(
 			{
 				"month": row.month,
 				"qty": flt(row.qty, 3),
 				"revenue": flt(row.revenue, 2),
 				"margin": flt(flt(row.revenue) - cost, 2),
+				"cost_estimated": estimated,
 			}
 		)
 
 	customers = []
 	for row in _sales_rows(company, from_date, to_date, item_code=item_code):
-		cost, _estimated = ia.sales_cost(row.known_cost, row.unknown_qty, cost_now)
+		cost, estimated = ia.sales_cost(row.known_cost, row.unknown_qty, cost_now, row.unknown_lines)
 		margin = flt(row.revenue) - cost
 		customers.append(
 			{
@@ -422,6 +516,7 @@ def get_item_analytics_detail(item_code, from_date=None, to_date=None):
 				"revenue": flt(row.revenue, 2),
 				"margin": flt(margin, 2),
 				"margin_rate": round(margin / flt(row.revenue), 4) if flt(row.revenue) > 0 else None,
+				"cost_estimated": estimated,
 			}
 		)
 	customers.sort(key=lambda row: -row["revenue"])
@@ -443,6 +538,7 @@ def get_item_analytics_detail(item_code, from_date=None, to_date=None):
 		"customers": customers[:10],
 		"customer_count": len(customers),
 		"warehouses": stock,
+		"stock_as_of": str(now_datetime().replace(microsecond=0)),
 		"batches": [
 			{
 				"batch_no": row.batch_no,
@@ -467,4 +563,3 @@ def _stock_by_warehouse(company, item_code) -> list[dict]:
 		as_dict=True,
 	)
 	return [{"warehouse": row.warehouse, "qty": flt(row.qty, 3), "value": flt(row.value, 2)} for row in rows]
-

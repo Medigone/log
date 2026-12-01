@@ -1,6 +1,6 @@
 import type { StatusTone } from "@/shared/design/statusTone";
-import type { AbcClass, AnalyticsAlert, AnalyticsAlertCode, ItemAnalyticsRow, Quadrant } from "@/shared/api/analytics";
-import { formatMoney, formatShortDate } from "@/shared/format";
+import type { AbcClass, AnalyticsAlert, AnalyticsAlertCode, CostStatus, ItemAnalyticsRow, Quadrant } from "@/shared/api/analytics";
+import { formatMoney, formatShortDate, formatTime } from "@/shared/format";
 
 const PERCENT = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 1 });
 const RATIO = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 2 });
@@ -25,6 +25,52 @@ export function formatDays(value: number | null | undefined) {
   if (value == null) return "—";
   return value > 999 ? "> 999 j" : `${Math.round(value)} j`;
 }
+
+/** Horodatage de la situation actuelle : « 05/10/2026 à 14:32 ». */
+export function formatAsOf(value: string | null | undefined) {
+  if (!value) return "—";
+  const time = formatTime(value);
+  return time === "—" ? formatShortDate(value) : `${formatShortDate(value)} à ${time}`;
+}
+
+/** Montant éventuellement estimé : préfixé de « ≈ ». */
+export function formatEstimatedMoney(value: number, estimated: boolean | undefined) {
+  return `${estimated ? "≈ " : ""}${formatMoney(value)}`;
+}
+
+export const COST_STATUS: Record<CostStatus, { label: string; short: string; tone: StatusTone; hint: string }> = {
+  historical: {
+    label: "Coûts historiques disponibles",
+    short: "Coûts historiques",
+    tone: "success",
+    hint: "Toutes les sorties sont valorisées au coût enregistré sur le BL.",
+  },
+  partial: {
+    label: "Coûts partiellement estimés",
+    short: "Coûts estimés",
+    tone: "warning",
+    hint: "Certaines sorties n'ont pas de coût historique : il est estimé au coût actuel.",
+  },
+  insufficient: {
+    label: "Données insuffisantes",
+    short: "Marge non fiable",
+    tone: "danger",
+    hint: "Plus de la moitié du CA n'a pas de coût historique, ou aucun coût actuel ne permet de l'estimer : la marge n'est pas exploitable.",
+  },
+};
+
+/** La marge repose-t-elle (en partie) sur des coûts estimés ? */
+export function marginIsEstimated(status: CostStatus | null | undefined) {
+  return status === "partial" || status === "insufficient";
+}
+
+/** Libellés figés expliquant la temporalité des chiffres. */
+export const TEMPORALITY = {
+  revenue: "CA livré : bons de livraison validés sur la période, retours déduits. Ce n'est pas le CA facturé.",
+  turns:
+    "Calculé sur le stock moyen de la période (valeur fin de journée moyenne, reconstituée depuis le grand livre de stock), et non sur le stock actuel.",
+  current: "Situation actuelle, indépendante de la période choisie.",
+} as const;
 
 export function deltaTone(value: number | null | undefined): StatusTone {
   if (value == null || Math.abs(value) < 0.005) return "neutral";
@@ -58,15 +104,25 @@ export const ALERT_LABELS: Record<AnalyticsAlertCode, string> = {
   estimated_cost: "Coût estimé",
 };
 
-/** Libellés du bandeau « gisements de profit », par ordre d'importance. */
-export const OPPORTUNITIES: Array<{ code: Exclude<AnalyticsAlertCode, "estimated_cost">; label: string; hint: string }> = [
-  { code: "dormant", label: "Stock dormant", hint: "trésorerie à libérer" },
-  { code: "overstock", label: "Surstock", hint: "excédent au-delà de la couverture cible" },
-  { code: "expiry", label: "Lots à écouler", hint: "avant leur date de péremption" },
-  { code: "negative_margin", label: "Ventes à perte", hint: "perte sur la période" },
-  { code: "discount", label: "Remises", hint: "marge cédée sous le tarif" },
-  { code: "price_below_cost", label: "Tarifs sous le coût", hint: "perte estimée par mois" },
-  { code: "low_cover", label: "Ruptures proches", hint: "marge mensuelle menacée" },
+/**
+ * Libellés du bandeau « gisements de profit », par ordre d'importance.
+ * `current` : montant issu de la situation actuelle du stock ; sinon, de la période analysée.
+ * `estimated` : montant projeté (ordre de grandeur), pas une perte constatée.
+ */
+export const OPPORTUNITIES: Array<{
+  code: Exclude<AnalyticsAlertCode, "estimated_cost">;
+  label: string;
+  hint: string;
+  current?: boolean;
+  estimated?: boolean;
+}> = [
+  { code: "dormant", label: "Stock dormant", hint: "trésorerie à libérer", current: true },
+  { code: "overstock", label: "Surstock", hint: "excédent au-delà de la couverture cible", current: true },
+  { code: "expiry", label: "Lots à écouler", hint: "valeur des lots proches de leur péremption", current: true, estimated: true },
+  { code: "negative_margin", label: "Ventes à perte", hint: "perte constatée sur la période" },
+  { code: "discount", label: "Remises commerciales", hint: "accordées sous le tarif de la vente" },
+  { code: "price_below_cost", label: "Tarifs sous le coût", hint: "écart mensuel estimé", estimated: true },
+  { code: "low_cover", label: "Ruptures proches", hint: "marge mensuelle historique en jeu", current: true, estimated: true },
 ];
 
 /** Phrase courte expliquant une alerte, avec sa mesure. */
@@ -74,7 +130,7 @@ export function alertDetail(alert: AnalyticsAlert): string {
   const value = alert.value;
   switch (alert.code) {
     case "negative_margin":
-      return `${formatMoney(alert.impact)} perdus sur la période`;
+      return `${formatEstimatedMoney(alert.impact, alert.estimated)} perdus sur la période${alert.estimated ? " (coûts en partie estimés)" : ""}`;
     case "price_below_cost":
       return `Tarif ${formatPercent(Number(value))} sous le coût actuel`;
     case "dormant":
@@ -86,9 +142,11 @@ export function alertDetail(alert: AnalyticsAlert): string {
     case "overstock":
       return `${formatDays(Number(value))} de stock · ${formatMoney(alert.impact)} en excès`;
     case "discount":
-      return `Prix moyen ${formatPercent(Number(value))} sous le tarif`;
+      return `Remises commerciales : ${formatPercent(Number(value))} du tarif de la vente · ${formatMoney(alert.impact)} accordés`;
     case "estimated_cost":
-      return "Coût de certaines sorties estimé au coût actuel";
+      return value == null
+        ? "Coût de certaines sorties estimé au coût actuel"
+        : `Coût estimé au coût actuel sur ${formatPercent(Number(value))} du CA`;
   }
 }
 
@@ -173,7 +231,9 @@ function csvCell(value: unknown) {
   return /[";\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
-export function itemsCsv(rows: ItemAnalyticsRow[]) {
+/** Export article ; `stockAsOf` date les colonnes de stock actuel (situation, non historique). */
+export function itemsCsv(rows: ItemAnalyticsRow[], stockAsOf?: string) {
+  const current = stockAsOf ? `Stock actuel au ${formatShortDate(stockAsOf)}` : "Stock actuel";
   const columns: Array<[string, (row: ItemAnalyticsRow) => unknown]> = [
     ["Code", (row) => row.item_code],
     ["Article", (row) => row.item_name],
@@ -182,17 +242,26 @@ export function itemsCsv(rows: ItemAnalyticsRow[]) {
     ["Classe ABC", (row) => row.abc],
     ["Quadrant", (row) => (row.quadrant ? QUADRANTS[row.quadrant].label : "")],
     ["Qté vendue", (row) => row.qty],
-    ["CA HT", (row) => row.revenue],
-    ["Coût", (row) => row.cost],
+    ["CA livré HT", (row) => row.revenue],
+    ["Coût des ventes", (row) => row.cost],
     ["Marge", (row) => row.margin],
     ["Taux de marque", (row) => row.margin_rate],
     ["Taux de marge", (row) => row.markup],
     ["Part de la marge", (row) => row.margin_share],
-    ["Stock (qté)", (row) => row.stock_qty],
-    ["Stock (valeur)", (row) => row.stock_value],
-    ["Couverture (j)", (row) => row.cover_days],
-    ["Rotation", (row) => row.rotation],
-    ["GMROI", (row) => row.gmroi],
+    ["Fiabilité des coûts", (row) => (row.cost_status ? COST_STATUS[row.cost_status].label : "")],
+    ["Part du CA au coût estimé", (row) => row.cost_estimated_share],
+    ["Coût estimé (DA)", (row) => row.cost_estimated_amount],
+    ["Remise accordée (DA)", (row) => row.discount_amount],
+    ["Taux de remise", (row) => row.discount],
+    ["dont remises commerciales (DA)", (row) => row.commercial_discount_amount],
+    ["dont promotions (DA)", (row) => row.promo_discount_amount],
+    ["Écart au tarif actuel", (row) => row.price_gap],
+    ["Stock moyen période (valeur)", (row) => row.average_stock_value],
+    ["Rotation (stock moyen)", (row) => row.rotation],
+    ["GMROI (stock moyen)", (row) => row.gmroi],
+    [`${current} (qté)`, (row) => row.stock_qty],
+    [`${current} (valeur)`, (row) => row.stock_value],
+    ["Couverture actuelle (j)", (row) => row.cover_days],
     ["Dernière vente", (row) => row.last_sale],
     ["Évolution CA", (row) => row.revenue_delta],
     ["Alertes", (row) => row.alerts.map((alert) => ALERT_LABELS[alert.code]).join(", ")],

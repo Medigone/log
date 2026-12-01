@@ -21,16 +21,32 @@ function item(overrides: Partial<ItemAnalyticsRow>): ItemAnalyticsRow {
     margin_rate: null,
     markup: null,
     cost_estimated: false,
+    cost_estimated_lines: 0,
+    cost_estimated_share: null,
+    cost_estimated_amount: 0,
+    cost_estimated_revenue: 0,
+    cost_coverage: null,
+    cost_status: null,
+    gross_revenue: 0,
     customers: 0,
     deliveries: 0,
     avg_price: null,
     list_price: null,
     buying_price: null,
     unit_cost: null,
+    list_amount: 0,
     discount: null,
-    discount_loss: 0,
+    discount_amount: 0,
+    promo_discount_amount: 0,
+    commercial_discount_amount: 0,
+    commercial_discount: null,
+    discount_coverage: null,
+    price_gap: null,
     stock_qty: 0,
     stock_value: 0,
+    average_stock_value: null,
+    average_stock_qty: null,
+    stock_history_available: false,
     cover_days: null,
     rotation: null,
     gmroi: null,
@@ -72,8 +88,11 @@ const star = item({
   margin_share: 0.9,
   abc: "A",
   quadrant: "star",
+  cost_status: "historical",
   stock_qty: 30,
   stock_value: 27000,
+  average_stock_value: 24000,
+  stock_history_available: true,
   cover_days: 22.5,
   rotation: 16.2,
   gmroi: 5.4,
@@ -97,10 +116,21 @@ const loss = item({
   margin_rate: -0.25,
   abc: "C",
   quadrant: "poids_mort",
+  cost_status: "partial",
+  cost_estimated: true,
+  cost_estimated_lines: 2,
+  cost_estimated_share: 0.25,
+  cost_estimated_amount: 1250,
+  cost_coverage: 0.75,
+  stock_history_available: true,
+  average_stock_value: 1500,
   stock_qty: 10,
   stock_value: 1000,
   cover_days: 18,
-  alerts: [{ code: "negative_margin", tone: "danger", impact: 1000, value: -0.25 }],
+  alerts: [
+    { code: "negative_margin", tone: "danger", impact: 1000, value: -0.25, estimated: true },
+    { code: "estimated_cost", tone: "neutral", impact: 0, value: 0.25 },
+  ],
   impact: 1000,
 });
 
@@ -115,6 +145,7 @@ const data: ItemAnalyticsData = {
     expiry_days: 30,
     matrix: { margin_rate: 0.1, cover_days: 20 },
   },
+  stock: { as_of: "2026-10-05 14:32:00", valuation_pending: false },
   totals: {
     revenue: 148000,
     cost: 113000,
@@ -122,8 +153,23 @@ const data: ItemAnalyticsData = {
     margin_rate: 0.2365,
     markup: 0.31,
     stock_value: 80000,
-    rotation: 5.73,
-    gmroi: 1.77,
+    average_stock_value: 25500,
+    rotation: 17.97,
+    gmroi: 5.57,
+    items_without_stock_history: 0,
+    cost_quality: {
+      estimated_lines: 2,
+      estimated_items: 1,
+      estimated_share: 0.027,
+      estimated_amount: 1250,
+      coverage: 0.973,
+      status: "partial",
+      insufficient_items: 0,
+    },
+    discount_amount: 0,
+    commercial_discount_amount: 0,
+    promo_discount_amount: 0,
+    discount: null,
     prev_revenue: 120000,
     prev_margin: 30000,
     revenue_delta: 0.2333,
@@ -176,6 +222,7 @@ describe("ItemAnalyticsPage", () => {
               cost: 113000,
               margin: 35000,
               margin_rate: 0.2365,
+              cost_estimated: false,
               margin_share: 1,
               abc: "A",
               items: 2,
@@ -270,5 +317,127 @@ describe("ItemAnalyticsPage", () => {
     expect(last.fromDate < last.toDate).toBe(true);
     await chooseOption(user, screen.getByRole("combobox", { name: "Groupe" }), "Laits infantiles");
     expect(mocks.useItemAnalytics).toHaveBeenLastCalledWith(expect.objectContaining({ itemGroup: "Laits infantiles" }));
+  });
+  it("distingue la performance de la période et la situation actuelle du stock", () => {
+    renderPage();
+    const scope = screen.getByRole("region", { name: "Périmètre des données" });
+    expect(scope).toHaveTextContent("Performance du 08/07/2026 au 05/10/2026");
+    expect(scope).toHaveTextContent("Stock et alertes : situation au 05/10/2026 à 14:32");
+    const kpis = screen.getByRole("region", { name: "Indicateurs de rentabilité" });
+    expect(within(kpis).getByText("CA livré HT")).toBeInTheDocument();
+    expect(within(kpis).getByText("Stock actuel")).toBeInTheDocument();
+    expect(within(kpis).getByText(/Stock moyen 25/)).toBeInTheDocument();
+    expect(within(kpis).getByRole("button", { name: "Calcul du GMROI" })).toBeInTheDocument();
+  });
+
+  it("signale les coûts estimés au niveau global, dans le tableau et dans la fiche", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    const quality = screen.getByRole("list", { name: "Fiabilité des données" });
+    expect(quality).toHaveTextContent("2,7 % du CA livré a un coût estimé");
+    const kpis = screen.getByRole("region", { name: "Indicateurs de rentabilité" });
+    expect(within(kpis).getByText(/≈ 35/)).toBeInTheDocument();
+    expect(within(kpis).getByText(/Coûts estimés/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "Articles" }));
+    const table = screen.getByRole("table", { name: "Analyse par article" });
+    const savon = within(table).getByText("Savon doux").closest("tr") as HTMLElement;
+    expect(savon).toHaveTextContent("≈");
+    await user.click(within(table).getByText("Savon doux"));
+    const dialog = screen.getByRole("dialog", { name: "Savon doux" });
+    const panel = within(dialog).getByRole("region", { name: "Fiabilité des coûts" });
+    expect(panel).toHaveTextContent("Coûts estimés");
+    expect(panel).toHaveTextContent("25 %");
+    expect(within(dialog).getByText(/perdus sur la période \(coûts en partie estimés\)/)).toBeInTheDocument();
+  });
+
+  it("indique les données de stock indisponibles et la revalorisation en attente", () => {
+    mocks.useItemAnalytics.mockReturnValue({
+      data: {
+        message: {
+          ...data,
+          stock: { ...data.stock, valuation_pending: true },
+          totals: { ...data.totals, items_without_stock_history: 1, cost_quality: { ...data.totals.cost_quality, status: "historical", estimated_items: 0 } },
+          items: [{ ...star, stock_history_available: false, rotation: null, gmroi: null }, loss, dormant],
+        },
+      },
+      error: undefined,
+      isLoading: false,
+      isValidating: false,
+      mutate: vi.fn(),
+    });
+    renderPage();
+    const quality = screen.getByRole("list", { name: "Fiabilité des données" });
+    expect(quality).toHaveTextContent("1 article vendu sans historique de stock cohérent");
+    expect(quality).toHaveTextContent("revalorisation du stock est en attente");
+  });
+
+  it("masque rotation, GMROI, couverture et matrice sous filtre client", async () => {
+    mocks.useItemAnalytics.mockReturnValue({
+      data: {
+        message: {
+          ...data,
+          customer: "CLI-1",
+          thresholds: { ...data.thresholds, matrix: { margin_rate: null, cover_days: null } },
+          totals: { ...data.totals, rotation: null, gmroi: null, average_stock_value: null },
+          items: [{ ...star, quadrant: null, rotation: null, gmroi: null, cover_days: null }, loss],
+        },
+      },
+      error: undefined,
+      isLoading: false,
+      isValidating: false,
+      mutate: vi.fn(),
+    });
+    const user = userEvent.setup();
+    renderPage();
+    const kpis = screen.getByRole("region", { name: "Indicateurs de rentabilité" });
+    expect(within(kpis).queryByText("GMROI")).not.toBeInTheDocument();
+    expect(within(kpis).queryByText("Rotation annuelle")).not.toBeInTheDocument();
+    expect(within(kpis).getByText("Stock global (indicatif)")).toBeInTheDocument();
+    expect(screen.getByText(/Non disponible pour un seul client/)).toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: /Nuage des articles/ })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "Articles" }));
+    const table = screen.getByRole("table", { name: "Analyse par article" });
+    expect(within(table).getByText("Stock global")).toBeInTheDocument();
+    expect(within(table).queryByText("Rotation · GMROI")).not.toBeInTheDocument();
+    expect(within(table).queryByText(/de couverture/)).not.toBeInTheDocument();
+  });
+
+  it("affiche les remises accordées séparément de l'écart au tarif actuel", async () => {
+    const repriced = {
+      ...star,
+      list_price: 1300,
+      price_gap: 0.077,
+      list_amount: 150000,
+      discount: 0.04,
+      discount_amount: 6000,
+      commercial_discount_amount: 4000,
+      promo_discount_amount: 2000,
+      discount_coverage: 1,
+    };
+    mocks.useItemAnalytics.mockReturnValue({
+      data: { message: { ...data, items: [repriced, loss, dormant] } },
+      error: undefined,
+      isLoading: false,
+      isValidating: false,
+      mutate: vi.fn(),
+    });
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(screen.getByRole("tab", { name: "Articles" }));
+    await user.click(within(screen.getByRole("table", { name: "Analyse par article" })).getByText("Lait 1er âge"));
+    const prices = within(screen.getByRole("dialog", { name: "Lait 1er âge" })).getByRole("region", { name: "Prix et marge" });
+    expect(prices).toHaveTextContent(/Remise accordée \(tarif de la vente\)4 %/);
+    expect(prices).toHaveTextContent(/dont remises commerciales4\s000/);
+    expect(prices).toHaveTextContent(/Écart du prix moyen au tarif actuel7,7 %/);
+    expect(prices).toHaveTextContent("ce n’est pas une remise accordée");
+  });
+
+  it("affiche les états de chargement et d'erreur", () => {
+    mocks.useItemAnalytics.mockReturnValue({ data: undefined, error: { message: "Accès refusé" }, isLoading: false, isValidating: false, mutate: vi.fn() });
+    renderPage();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Périmètre des données" })).not.toBeInTheDocument();
   });
 });

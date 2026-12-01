@@ -2,18 +2,23 @@ import { LoaderCircle } from "lucide-react";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { KpiTile } from "@/components/ui/kpi-tile";
 import { StatusBadge } from "@/components/ui/status-badge";
+import { cn } from "@/lib/utils";
 import { apiErrorMessage } from "@/shared/api/distribution";
 import { useItemAnalyticsDetail, type ItemAnalyticsRow } from "@/shared/api/analytics";
 import { formatMoney, formatQuantity, formatShortDate } from "@/shared/format";
+import { CostStatusBadge } from "@/features/analytics/AnalyticsHints";
 import {
   ABC_HINTS,
   ALERT_LABELS,
   alertDetail,
+  COST_STATUS,
   deltaTone,
+  formatAsOf,
   formatDays,
   formatDelta,
   formatPercent,
   formatRatio,
+  marginIsEstimated,
   primaryAction,
   QUADRANTS,
 } from "@/features/analytics/analyticsShared";
@@ -32,17 +37,28 @@ export function ItemAnalyticsDetail({
   fromDate,
   toDate,
   onClose,
+  customerScope = false,
+  stockAsOf,
 }: {
   row: ItemAnalyticsRow;
   fromDate: string;
   toDate: string;
   onClose: () => void;
+  customerScope?: boolean;
+  stockAsOf?: string;
 }) {
   const { data, error, isLoading } = useItemAnalyticsDetail(row.item_code, fromDate, toDate);
   const detail = data?.message;
   const action = primaryAction(row);
   const delta = formatDelta(row.revenue_delta);
   const uom = detail?.stock_uom ?? row.stock_uom ?? "";
+  const asOf = formatAsOf(detail?.stock_as_of ?? stockAsOf);
+  const estimated = marginIsEstimated(row.cost_status);
+  const turnsHint = row.stock_history_available
+    ? `Sur stock moyen ${formatMoney(row.average_stock_value ?? 0)}`
+    : row.qty
+      ? "Historique de stock indisponible"
+      : "Aucune vente sur la période";
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -69,23 +85,54 @@ export function ItemAnalyticsDetail({
         </DialogHeader>
 
         <DialogBody className="-mx-1 flex flex-col gap-5 px-1">
-          <section aria-label="Chiffres clés" className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+          <section
+            aria-label="Chiffres clés"
+            className={cn("grid grid-cols-2 gap-3 md:grid-cols-3", customerScope ? "xl:grid-cols-4" : "xl:grid-cols-6")}
+          >
             <KpiTile
-              label="CA HT"
+              label="CA livré HT"
               value={formatMoney(row.revenue)}
               hint={delta ? <StatusBadge tone={deltaTone(row.revenue_delta)} size="sm" dot={false}>{delta} vs période préc.</StatusBadge> : "Pas d'historique"}
             />
             <KpiTile
               label="Marge"
-              value={formatMoney(row.margin)}
-              tone={row.margin < 0 ? "danger" : "neutral"}
-              hint={`Marque ${formatPercent(row.margin_rate)} · ${formatPercent(row.margin_share)} de la marge totale`}
+              value={`${estimated ? "≈ " : ""}${formatMoney(row.margin)}`}
+              tone={row.margin < 0 && row.cost_status !== "insufficient" ? "danger" : "neutral"}
+              hint={
+                <span className="flex flex-wrap items-center gap-1.5">
+                  Marque {formatPercent(row.margin_rate)} · {formatPercent(row.margin_share)} de la marge totale
+                  <CostStatusBadge status={row.cost_status} share={row.cost_estimated_share} />
+                </span>
+              }
             />
             <KpiTile label="Quantité vendue" value={formatQuantity(row.qty)} hint={`${row.customers} clients · ${row.deliveries} BL`} />
-            <KpiTile label="Stock" value={formatMoney(row.stock_value)} hint={`${formatQuantity(row.stock_qty)} ${uom} · ${formatDays(row.cover_days)} de couverture`} />
-            <KpiTile label="Rotation" value={formatRatio(row.rotation)} hint="Stock écoulé par an" />
-            <KpiTile label="GMROI" value={formatRatio(row.gmroi)} hint="Marge annuelle par DA de stock" />
+            <KpiTile
+              label={customerScope ? "Stock global (indicatif)" : "Stock actuel"}
+              value={formatMoney(row.stock_value)}
+              hint={`${formatQuantity(row.stock_qty)} ${uom}${customerScope ? "" : ` · ${formatDays(row.cover_days)} de couverture`} · au ${asOf}`}
+            />
+            {!customerScope && (
+              <KpiTile
+                label="Rotation"
+                value={row.rotation == null ? "—" : formatRatio(row.rotation)}
+                hint={turnsHint}
+              />
+            )}
+            {!customerScope && (
+              <KpiTile
+                label="GMROI"
+                value={row.gmroi == null ? "—" : formatRatio(row.gmroi)}
+                hint={row.stock_history_available ? "Marge annuelle par DA de stock moyen" : turnsHint}
+              />
+            )}
           </section>
+
+          {!customerScope && (
+            <p className="-mt-2 t-meta text-muted-foreground">
+              CA et marge : du {formatShortDate(fromDate)} au {formatShortDate(toDate)} (CA livré, pas facturé). Rotation et GMROI :
+              coût des ventes et marge annualisés / stock moyen de la période. Stock et couverture : situation au {asOf}.
+            </p>
+          )}
 
           {(action || row.alerts.length > 0) && (
             <section aria-label="Recommandation" className="grid gap-3 rounded-lg border bg-surface-subtle/60 p-4 md:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
@@ -114,14 +161,44 @@ export function ItemAnalyticsDetail({
               <Panel title="Prix et marge">
                 <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1.5 text-sm">
                   <Fact label="Prix moyen vendu" value={row.avg_price == null ? "—" : formatMoney(row.avg_price, { precise: true })} />
-                  <Fact label="Prix tarif" value={row.list_price == null ? "—" : formatMoney(row.list_price, { precise: true })} />
-                  <Fact label="Remise moyenne" value={formatPercent(row.discount)} />
-                  <Fact label="Manque à gagner (remises)" value={formatMoney(row.discount_loss)} />
+                  <Fact
+                    label="Remise accordée (tarif de la vente)"
+                    value={row.discount == null ? "—" : `${formatPercent(row.discount)} · ${formatMoney(row.discount_amount)}`}
+                  />
+                  <Fact label="dont remises commerciales" value={formatMoney(row.commercial_discount_amount)} />
+                  <Fact label="dont promotions et gratuités" value={formatMoney(row.promo_discount_amount)} />
+                  <Fact label="Tarif actuel" value={row.list_price == null ? "—" : formatMoney(row.list_price, { precise: true })} />
+                  <Fact label="Écart du prix moyen au tarif actuel" value={formatPercent(row.price_gap)} />
                   <Fact label="Coût unitaire actuel" value={row.unit_cost == null ? "—" : formatMoney(row.unit_cost, { precise: true })} />
                   <Fact label="Taux de marge / marque" value={`${formatPercent(row.markup)} / ${formatPercent(row.margin_rate)}`} />
                   <Fact label="Dernière vente" value={formatShortDate(row.last_sale ?? undefined)} />
                 </dl>
+                {row.discount_coverage != null && row.discount_coverage < 0.995 && (
+                  <p className="t-meta text-muted-foreground">
+                    Remises calculées sur {formatPercent(row.discount_coverage)} du CA : les autres lignes n’ont pas de tarif enregistré.
+                  </p>
+                )}
+                <p className="t-meta text-muted-foreground">
+                  L’écart au tarif actuel peut venir d’un changement de tarif : ce n’est pas une remise accordée.
+                </p>
               </Panel>
+
+              {row.cost_status && (
+                <Panel title="Fiabilité des coûts">
+                  <p className="flex flex-wrap items-center gap-2 text-sm">
+                    <CostStatusBadge status={row.cost_status} always />
+                    <span className="text-muted-foreground">{COST_STATUS[row.cost_status].hint}</span>
+                  </p>
+                  {row.cost_status !== "historical" && (
+                    <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1.5 text-sm">
+                      <Fact label="Lignes de BL au coût estimé" value={String(row.cost_estimated_lines)} />
+                      <Fact label="Part du CA au coût estimé" value={formatPercent(row.cost_estimated_share)} />
+                      <Fact label="Coût des ventes estimé" value={`≈ ${formatMoney(row.cost_estimated_amount)}`} />
+                      <Fact label="Couverture des coûts historiques" value={formatPercent(row.cost_coverage)} />
+                    </dl>
+                  )}
+                </Panel>
+              )}
 
               <Panel title="Marge par mois">
                 {isLoading && !detail ? <Loading /> : detail ? <MonthlyBars series={detail.series} /> : null}
@@ -153,6 +230,7 @@ export function ItemAnalyticsDetail({
                               <td className="py-1.5 pr-3">{customer.customer_name}</td>
                               <td className="num py-1.5 text-right whitespace-nowrap">{formatMoney(customer.revenue)}</td>
                               <td className={`num py-1.5 pl-3 text-right ${customer.margin < 0 ? "text-red-700" : ""}`}>
+                                {customer.cost_estimated ? "≈ " : ""}
                                 {formatPercent(customer.margin_rate)}
                               </td>
                             </tr>
@@ -164,7 +242,7 @@ export function ItemAnalyticsDetail({
                     )}
                   </Panel>
 
-                  <Panel title="Stock par dépôt">
+                  <Panel title={`Stock actuel par dépôt · au ${asOf}`}>
                     {detail.warehouses.length ? (
                       <ul className="flex flex-col gap-1 text-sm">
                         {detail.warehouses.map((entry) => (
@@ -237,7 +315,7 @@ function Fact({ label, value }: { label: string; value: string }) {
   );
 }
 
-function MonthlyBars({ series }: { series: Array<{ month: string; margin: number; revenue: number }> }) {
+function MonthlyBars({ series }: { series: Array<{ month: string; margin: number; revenue: number; cost_estimated?: boolean }> }) {
   if (!series.length) return <p className="text-sm text-muted-foreground">Aucune vente sur la période.</p>;
   const max = Math.max(1, ...series.map((entry) => Math.abs(entry.margin)));
   return (
@@ -246,11 +324,18 @@ function MonthlyBars({ series }: { series: Array<{ month: string; margin: number
         <div
           key={entry.month}
           className="flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1"
-          title={`${monthLabel(entry.month)} : marge ${formatMoney(entry.margin)} · CA ${formatMoney(entry.revenue)}`}
+          title={`${monthLabel(entry.month)} : marge ${entry.cost_estimated ? "estimée " : ""}${formatMoney(entry.margin)} · CA ${formatMoney(entry.revenue)}`}
         >
-          <span className="num truncate text-[11px] text-muted-foreground">{formatMoney(entry.margin)}</span>
+          <span className="num truncate text-[11px] text-muted-foreground">
+            {entry.cost_estimated ? "≈ " : ""}
+            {formatMoney(entry.margin)}
+          </span>
           <div
-            className={`w-full max-w-16 rounded-t-sm ${entry.margin < 0 ? "bg-red-400" : "bg-foreground/70"}`}
+            className={cn(
+              "w-full max-w-16 rounded-t-sm",
+              entry.margin < 0 ? "bg-red-400" : "bg-foreground/70",
+              entry.cost_estimated && "opacity-50",
+            )}
             style={{ height: `${Math.max(3, Math.round((Math.abs(entry.margin) / max) * 110))}px` }}
           />
           <span className="num text-[11px] text-muted-foreground">{monthLabel(entry.month)}</span>

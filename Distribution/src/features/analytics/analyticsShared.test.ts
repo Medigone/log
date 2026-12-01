@@ -5,8 +5,10 @@ import {
   EMPTY_FILTERS,
   filterItems,
   formatDelta,
+  formatAsOf,
   formatPercent,
   itemsCsv,
+  marginIsEstimated,
   presetRange,
   primaryAction,
   priorityActions,
@@ -56,6 +58,47 @@ describe("analyticsShared", () => {
     expect(primaryAction(rows[1])).toBe("Suspendre les achats et pousser les ventes");
     expect(primaryAction(rows[2])).toBe("Pousser : promo, commerciaux, Store");
     expect(alertDetail({ code: "dormant", tone: "danger", impact: 5000, value: null })).toMatch(/^Jamais vendu/);
+  });
+
+  it("explique les remises, les pertes estimées et la fiabilité des coûts", () => {
+    expect(alertDetail({ code: "discount", tone: "info", impact: 1200, value: 0.12 })).toMatch(/^Remises commerciales : 12 % du tarif de la vente/);
+    expect(alertDetail({ code: "negative_margin", tone: "danger", impact: 500, value: -0.1, estimated: true })).toMatch(
+      /^≈ .*perdus sur la période \(coûts en partie estimés\)$/,
+    );
+    expect(alertDetail({ code: "estimated_cost", tone: "warning", impact: 0, value: 0.6 })).toBe("Coût estimé au coût actuel sur 60 % du CA");
+    expect(marginIsEstimated("partial")).toBe(true);
+    expect(marginIsEstimated("historical")).toBe(false);
+    expect(formatAsOf("2026-10-05 14:32:00")).toBe("05/10/2026 à 14:32");
+  });
+
+  it("exporte la fiabilité, les remises, le stock moyen et le stock actuel daté", () => {
+    const csv = itemsCsv(
+      [
+        row({
+          item_code: "A",
+          cost_status: "partial",
+          cost_estimated_share: 0.25,
+          discount_amount: 150,
+          price_gap: 0.1,
+          average_stock_value: 680,
+          stock_value: 1100,
+          gmroi: 2.5,
+        } as Partial<ItemAnalyticsRow>),
+      ],
+      "2026-10-05 14:32:00",
+    );
+    const [header, line] = csv.split("\n");
+    const columns = header.split(";");
+    const cells = line.split(";");
+    const cell = (label: string) => cells[columns.indexOf(label)];
+    expect(cell("CA livré HT")).toBe("");
+    expect(cell("Fiabilité des coûts")).toBe("Coûts partiellement estimés");
+    expect(cell("Part du CA au coût estimé")).toBe("0,25");
+    expect(cell("Remise accordée (DA)")).toBe("150");
+    expect(cell("Écart au tarif actuel")).toBe("0,1");
+    expect(cell("Stock moyen période (valeur)")).toBe("680");
+    expect(cell("GMROI (stock moyen)")).toBe("2,5");
+    expect(cell("Stock actuel au 05/10/2026 (valeur)")).toBe("1100");
   });
 
   it("exporte un CSV séparé par des points-virgules", () => {

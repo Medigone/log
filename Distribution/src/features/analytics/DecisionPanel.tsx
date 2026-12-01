@@ -12,6 +12,7 @@ import {
   ALERT_LABELS,
   alertDetail,
   formatDays,
+  formatEstimatedMoney,
   formatPercent,
   primaryAction,
   priorityActions,
@@ -32,10 +33,21 @@ export function DecisionPanel({
   const matrix = data.thresholds.matrix;
   const actions = priorityActions(data.items);
   const [zoomed, setZoomed] = useState(false);
-  const thresholds = `Seuils = médianes des articles vendus : taux de marque ${formatPercent(matrix.margin_rate)}, couverture ${formatDays(matrix.cover_days)}.`;
+  const thresholds = `Seuils = médianes des articles vendus : taux de marque ${formatPercent(matrix.margin_rate)}, couverture actuelle ${formatDays(matrix.cover_days)}.`;
 
   return (
     <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+      {data.customer ? (
+        <Card>
+          <CardHeader className="border-b border-hairline">
+            <CardTitle>Matrice marge × rotation</CardTitle>
+          </CardHeader>
+          <CardContent className="py-8 text-center text-sm text-muted-foreground">
+            Non disponible pour un seul client : la rotation dépend du stock de toute l’entreprise, pas des achats d’un client.
+            Retirez le filtre client pour afficher la matrice.
+          </CardContent>
+        </Card>
+      ) : (
       <Card>
         <CardHeader className="border-b border-hairline">
           <CardTitle>Matrice marge × rotation</CardTitle>
@@ -60,8 +72,9 @@ export function DecisionPanel({
           />
         </CardContent>
       </Card>
+      )}
 
-      {zoomed && (
+      {zoomed && !data.customer && (
         <Dialog open onOpenChange={(open) => !open && setZoomed(false)}>
           <DialogContent size="sm:max-w-[min(96vw,1400px)]" className="sm:p-6">
             <DialogHeader className="pr-8">
@@ -92,7 +105,9 @@ export function DecisionPanel({
             <Sparkles className="size-4 text-brand-600" />
             Actions prioritaires
           </CardTitle>
-          <p className="t-meta text-muted-foreground">Articles classés par montant en jeu : perte, stock immobilisé ou marge menacée.</p>
+          <p className="t-meta text-muted-foreground">
+            Articles classés par montant en jeu : perte, stock immobilisé ou marge menacée. ≈ = montant estimé.
+          </p>
         </CardHeader>
         <CardContent className="p-0">
           {actions.length ? (
@@ -130,7 +145,7 @@ function QuadrantTile({ quadrant, data, onClick }: { quadrant: Quadrant; data: I
       <p className="t-meta text-muted-foreground">{meta.axes}</p>
       <p className="text-xs text-foreground">
         Marge <span className="num font-medium">{formatMoney(summary.margin)}</span>
-        <span className="text-muted-foreground"> · stock </span>
+        <span className="text-muted-foreground"> · stock actuel </span>
         <span className="num">{formatMoney(summary.stock_value)}</span>
       </p>
       {top.length > 0 && <p className="truncate t-meta text-muted-foreground">{top.map((row) => row.item_name).join(", ")}</p>}
@@ -163,7 +178,9 @@ function PriorityRow({ rank, row, onOpen }: { rank: number; row: ItemAnalyticsRo
           {main && <p className="mt-0.5 t-meta text-muted-foreground">{alertDetail(main)}</p>}
           <p className="mt-1 text-xs font-medium text-foreground">→ {primaryAction(row)}</p>
         </div>
-        <span className="num shrink-0 text-right text-sm font-semibold">{formatMoney(row.impact)}</span>
+        <span className="num shrink-0 text-right text-sm font-semibold">
+          {formatEstimatedMoney(row.impact, alerts.some((alert) => alert.estimated && alert.impact > 0))}
+        </span>
       </button>
     </li>
   );

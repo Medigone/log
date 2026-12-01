@@ -10,8 +10,15 @@ import {
   formatDelta,
   formatPercent,
   formatRatio,
+  marginIsEstimated,
   QUADRANTS,
 } from "@/features/analytics/analyticsShared";
+
+/** Rotation · GMROI ; « n.d. » quand l'historique de stock n'est pas exploitable. */
+function turnsLabel(row: ItemAnalyticsRow) {
+  if (!row.stock_history_available && row.rotation == null && row.qty) return "n.d.";
+  return `${formatRatio(row.rotation)} · ${formatRatio(row.gmroi)}`;
+}
 
 const ABC_TONE = { A: "success", B: "info", C: "neutral" } as const;
 
@@ -22,8 +29,13 @@ export function ItemAnalyticsTable({
   fromDate,
   toDate,
   empty,
+  customerScope = false,
+  stockAsOf,
 }: {
   rows: ItemAnalyticsRow[];
+  /** Ventes d'un seul client : pas de rotation, de GMROI ni de couverture ; stock global indicatif. */
+  customerScope?: boolean;
+  stockAsOf?: string;
   expanded: string | null;
   onToggle: (itemCode: string) => void;
   fromDate: string;
@@ -88,9 +100,14 @@ export function ItemAnalyticsTable({
       numeric: true,
       sortValue: (row) => row.margin,
       cell: (row) => (
-        <div>
-          <p className={row.margin < 0 ? "font-medium text-red-700" : "font-medium"}>{formatMoney(row.margin)}</p>
-          <p className="t-meta text-muted-foreground">{formatPercent(row.margin_rate)}</p>
+        <div title={row.cost_status && marginIsEstimated(row.cost_status) ? "Marge calculée en partie sur des coûts estimés" : undefined}>
+          <p className={row.margin < 0 ? "font-medium text-red-700" : "font-medium"}>
+            {marginIsEstimated(row.cost_status) ? "≈ " : ""}
+            {formatMoney(row.margin)}
+          </p>
+          <p className="t-meta text-muted-foreground">
+            {row.cost_status === "insufficient" ? "non fiable" : formatPercent(row.margin_rate)}
+          </p>
         </div>
       ),
     },
@@ -106,7 +123,7 @@ export function ItemAnalyticsTable({
     },
     {
       id: "stock",
-      header: "Stock",
+      header: customerScope ? "Stock global" : "Stock actuel",
       width: "130px",
       align: "right",
       numeric: true,
@@ -115,20 +132,24 @@ export function ItemAnalyticsTable({
       cell: (row) => (
         <div>
           <p>{formatMoney(row.stock_value)}</p>
-          <p className="t-meta text-muted-foreground">{formatDays(row.cover_days)} de couverture</p>
+          {!customerScope && <p className="t-meta text-muted-foreground">{formatDays(row.cover_days)} de couverture</p>}
         </div>
       ),
     },
-    {
-      id: "gmroi",
-      header: "Rotation · GMROI",
-      width: "120px",
-      align: "right",
-      numeric: true,
-      hideBelow: "lg",
-      sortValue: (row) => row.gmroi ?? -1,
-      cell: (row) => `${formatRatio(row.rotation)} · ${formatRatio(row.gmroi)}`,
-    },
+    ...(customerScope
+      ? []
+      : [
+          {
+            id: "gmroi",
+            header: "Rotation · GMROI",
+            width: "120px",
+            align: "right",
+            numeric: true,
+            hideBelow: "lg",
+            sortValue: (row) => row.gmroi ?? -1,
+            cell: turnsLabel,
+          } satisfies DataTableColumn<ItemAnalyticsRow>,
+        ]),
     {
       id: "trend",
       header: "Évol. CA",
@@ -182,7 +203,14 @@ export function ItemAnalyticsTable({
         empty={empty}
       />
       {selected && (
-        <ItemAnalyticsDetail row={selected} fromDate={fromDate} toDate={toDate} onClose={() => onToggle(selected.item_code)} />
+        <ItemAnalyticsDetail
+          row={selected}
+          fromDate={fromDate}
+          toDate={toDate}
+          customerScope={customerScope}
+          stockAsOf={stockAsOf}
+          onClose={() => onToggle(selected.item_code)}
+        />
       )}
     </>
   );

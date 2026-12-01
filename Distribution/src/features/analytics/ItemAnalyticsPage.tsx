@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Banknote,
   Boxes,
+  CalendarRange,
   Download,
   Gauge,
   HandCoins,
@@ -27,16 +28,19 @@ import { cn } from "@/lib/utils";
 import { apiErrorMessage } from "@/shared/api/distribution";
 import { useItemAnalytics, type AbcClass, type ItemAnalyticsData, type ItemAnalyticsRow, type Quadrant } from "@/shared/api/analytics";
 import { formatMoney, formatShortDate } from "@/shared/format";
+import { CostStatusBadge, InfoHint } from "@/features/analytics/AnalyticsHints";
 import { CustomerAnalyticsTable } from "@/features/analytics/CustomerAnalyticsTable";
 import { DecisionPanel } from "@/features/analytics/DecisionPanel";
 import { ItemAnalyticsTable } from "@/features/analytics/ItemAnalyticsTable";
 import {
   ABC_HINTS,
   ALERT_LABELS,
+  COST_STATUS,
   deltaTone,
   downloadCsv,
   EMPTY_FILTERS,
   filterItems,
+  formatAsOf,
   formatDelta,
   formatPercent,
   formatRatio,
@@ -45,6 +49,7 @@ import {
   PERIOD_PRESETS,
   presetRange,
   QUADRANTS,
+  TEMPORALITY,
   type AlertFilter,
   type ItemFilters,
   type PeriodPreset,
@@ -110,7 +115,7 @@ export function ItemAnalyticsPage() {
     setExpanded(row.item_code);
     setTab("articles");
   };
-  const exportCsv = () => downloadCsv(`analyse-articles-${range.from}-${range.to}.csv`, itemsCsv(rows));
+  const exportCsv = () => downloadCsv(`analyse-articles-${range.from}-${range.to}.csv`, itemsCsv(rows, result?.stock.as_of));
 
   return (
     <>
@@ -158,7 +163,8 @@ export function ItemAnalyticsPage() {
 
       {customer && (
         <p className="flex flex-wrap items-center gap-2 rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-sm text-sky-900">
-          Analyse limitée aux ventes à <strong>{customerLabel}</strong> : les alertes de stock (dormant, surstock, rupture, péremption) sont masquées.
+          Analyse limitée aux ventes à <strong>{customerLabel}</strong> : rotation, GMROI, couverture, matrice et alertes de stock
+          ne sont pas calculés pour un seul client. Le stock affiché est celui de toute l’entreprise, à titre indicatif.
           <Button variant="ghost" size="sm" onClick={() => setCustomer("")}>
             <X /> Tous les clients
           </Button>
@@ -172,6 +178,7 @@ export function ItemAnalyticsPage() {
         </p>
       ) : null}
 
+      {result && <DataScope data={result} />}
       <Kpis data={result} onShowAlerts={() => showArticles({ alert: "any" })} />
       {result && <Opportunities data={result} onPick={(alert) => showArticles({ alert })} />}
 
@@ -239,6 +246,8 @@ export function ItemAnalyticsPage() {
           ) : (
             <ItemAnalyticsTable
               rows={rows}
+              customerScope={Boolean(result?.customer)}
+              stockAsOf={result?.stock.as_of}
               expanded={expanded}
               onToggle={(code) => setExpanded((current) => (current === code ? null : code))}
               fromDate={range.from}
@@ -264,18 +273,92 @@ export function ItemAnalyticsPage() {
   );
 }
 
+/** Temporalité des chiffres et fiabilité des données, en une ligne (détails au survol). */
+function DataScope({ data }: { data: ItemAnalyticsData }) {
+  const quality = data.totals.cost_quality;
+  const warnings: string[] = [];
+  if (quality.status === "partial" || quality.status === "insufficient") {
+    warnings.push(
+      `${formatPercent(quality.estimated_share)} du CA livré a un coût estimé au coût actuel (≈ ${formatMoney(quality.estimated_amount)} de coût des ventes, ${quality.estimated_items} article${quality.estimated_items > 1 ? "s" : ""}).`,
+    );
+  }
+  if (quality.insufficient_items) {
+    warnings.push(
+      `${quality.insufficient_items} article${quality.insufficient_items > 1 ? "s ont" : " a"} une marge non exploitable : aucune alerte de perte n’est émise pour ${quality.insufficient_items > 1 ? "eux" : "lui"}.`,
+    );
+  }
+  if (data.totals.items_without_stock_history) {
+    warnings.push(
+      `${data.totals.items_without_stock_history} article${data.totals.items_without_stock_history > 1 ? "s" : ""} vendu${data.totals.items_without_stock_history > 1 ? "s" : ""} sans historique de stock cohérent : rotation et GMROI non disponibles, exclus des totaux.`,
+    );
+  }
+  if (data.stock.valuation_pending) {
+    warnings.push("Une revalorisation du stock est en attente ou en échec : coûts et valeurs de stock peuvent encore évoluer.");
+  }
+  return (
+    <section aria-label="Périmètre des données" className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 t-meta text-muted-foreground">
+        <span className="inline-flex items-center gap-1.5">
+          <CalendarRange className="size-3.5" />
+          Performance du {formatShortDate(data.period.from_date)} au {formatShortDate(data.period.to_date)}
+          <InfoHint label="À propos de la performance">
+            {TEMPORALITY.revenue} Rotation et GMROI : {TEMPORALITY.turns.charAt(0).toLowerCase() + TEMPORALITY.turns.slice(1)}
+          </InfoHint>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <Boxes className="size-3.5" />
+          Stock et alertes : situation au {formatAsOf(data.stock.as_of)}
+          <InfoHint label="À propos de la situation actuelle">
+            {TEMPORALITY.current} Les alertes de stock (dormant, surstock, rupture, péremption) portent sur aujourd’hui, pas sur la
+            fin de la période.
+          </InfoHint>
+        </span>
+        {quality.status && (
+          <span className="inline-flex items-center gap-1.5">
+            <CostStatusBadge status={quality.status} always />
+            <InfoHint label="À propos de la fiabilité des coûts">{COST_STATUS[quality.status].hint}</InfoHint>
+          </span>
+        )}
+      </div>
+      {warnings.length > 0 && (
+        <ul
+          aria-label="Fiabilité des données"
+          className="flex flex-col gap-0.5 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+        >
+          {warnings.map((warning) => (
+            <li key={warning} className="flex gap-2">
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+              {warning}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 function Kpis({ data, onShowAlerts }: { data?: ItemAnalyticsData; onShowAlerts: () => void }) {
   const totals = data?.totals;
+  const customerScope = Boolean(data?.customer);
   const previous = data ? `vs ${formatShortDate(data.previous_period.from_date)} – ${formatShortDate(data.previous_period.to_date)}` : undefined;
   const delta = (value: number | null | undefined) => {
     const text = formatDelta(value);
     return text ? <StatusBadge tone={deltaTone(value)} size="sm" dot={false}>{text}</StatusBadge> : null;
   };
+  const marginEstimated = totals?.cost_quality.status === "partial" || totals?.cost_quality.status === "insufficient";
+  const averageStock = totals?.average_stock_value != null ? `Stock moyen ${formatMoney(totals.average_stock_value)}` : "Stock moyen";
   return (
-    <section aria-label="Indicateurs de rentabilité" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
+    <section
+      aria-label="Indicateurs de rentabilité"
+      className={cn("grid gap-3 sm:grid-cols-2", customerScope ? "lg:grid-cols-4" : "lg:grid-cols-3 2xl:grid-cols-6")}
+    >
       <KpiTile
         icon={Banknote}
-        label="CA HT"
+        label={
+          <span className="inline-flex items-center gap-1">
+            CA livré HT <InfoHint label="Définition du CA livré">{TEMPORALITY.revenue}</InfoHint>
+          </span>
+        }
         value={totals ? formatMoney(totals.revenue) : "—"}
         hint={totals ? <span className="flex flex-wrap items-center gap-1.5">{delta(totals.revenue_delta)}{previous}</span> : undefined}
       />
@@ -283,28 +366,51 @@ function Kpis({ data, onShowAlerts }: { data?: ItemAnalyticsData; onShowAlerts: 
         icon={HandCoins}
         tone={totals && totals.margin < 0 ? "danger" : "neutral"}
         label="Marge brute"
-        value={totals ? formatMoney(totals.margin) : "—"}
-        hint={totals ? <span className="flex flex-wrap items-center gap-1.5">{delta(totals.margin_delta)}Taux de marque {formatPercent(totals.margin_rate)}</span> : undefined}
+        value={totals ? `${marginEstimated ? "≈ " : ""}${formatMoney(totals.margin)}` : "—"}
+        hint={
+          totals ? (
+            <span className="flex flex-wrap items-center gap-1.5">
+              {delta(totals.margin_delta)}Taux de marque {formatPercent(totals.margin_rate)}
+              <CostStatusBadge status={totals.cost_quality.status} share={totals.cost_quality.estimated_share} />
+            </span>
+          ) : undefined
+        }
       />
       <KpiTile
         icon={Boxes}
-        label="Valeur du stock"
+        label={customerScope ? "Stock global (indicatif)" : "Stock actuel"}
         value={totals ? formatMoney(totals.stock_value) : "—"}
-        hint={totals ? `${totals.items_in_stock} articles en stock` : undefined}
+        hint={
+          totals
+            ? `${totals.items_in_stock} articles en stock · au ${formatAsOf(data?.stock.as_of)}`
+            : undefined
+        }
       />
-      <KpiTile
-        icon={Gauge}
-        label="Rotation annuelle"
-        value={totals ? `${formatRatio(totals.rotation)}×` : "—"}
-        hint="Coût des ventes annualisé / stock"
-      />
-      <KpiTile
-        icon={TrendingUp}
-        tone={totals?.gmroi != null && totals.gmroi < 1 ? "warning" : "neutral"}
-        label="GMROI"
-        value={totals ? formatRatio(totals.gmroi) : "—"}
-        hint="DA de marge par an pour 1 DA de stock"
-      />
+      {!customerScope && (
+        <KpiTile
+          icon={Gauge}
+          label={
+            <span className="inline-flex items-center gap-1">
+              Rotation annuelle <InfoHint label="Calcul de la rotation">Coût des ventes annualisé / stock moyen de la période. {TEMPORALITY.turns}</InfoHint>
+            </span>
+          }
+          value={totals?.rotation != null ? `${formatRatio(totals.rotation)}×` : "—"}
+          hint={totals ? `${averageStock} sur la période` : undefined}
+        />
+      )}
+      {!customerScope && (
+        <KpiTile
+          icon={TrendingUp}
+          tone={totals?.gmroi != null && totals.gmroi < 1 ? "warning" : "neutral"}
+          label={
+            <span className="inline-flex items-center gap-1">
+              GMROI <InfoHint label="Calcul du GMROI">Marge brute annualisée / stock moyen de la période, sur la somme des articles (et non la moyenne des GMROI). {TEMPORALITY.turns}</InfoHint>
+            </span>
+          }
+          value={totals ? formatRatio(totals.gmroi) : "—"}
+          hint="DA de marge par an pour 1 DA de stock moyen"
+        />
+      )}
       <KpiTile
         icon={TriangleAlert}
         tone={totals?.items_with_alerts ? "warning" : "neutral"}
@@ -323,6 +429,9 @@ function Opportunities({ data, onPick }: { data: ItemAnalyticsData; onPick: (ale
   return (
     <section aria-label="Gisements de profit" className="rounded-xl border bg-card p-3">
       <h2 className="t-micro text-muted-foreground">Gisements de profit</h2>
+      <p className="t-meta text-muted-foreground">
+        Montants indépendants, qui peuvent se recouper : ne pas les additionner. ≈ = ordre de grandeur estimé.
+      </p>
       <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
         {entries.map((entry) => {
           const value = data.opportunities[entry.code];
@@ -339,8 +448,14 @@ function Opportunities({ data, onPick }: { data: ItemAnalyticsData; onPick: (ale
                   {value.count} article{value.count > 1 ? "s" : ""}
                 </span>
               </p>
-              <p className="num text-lg font-semibold">{formatMoney(value.amount)}</p>
-              <p className="t-meta text-muted-foreground">{entry.hint}</p>
+              <p className="num text-lg font-semibold">
+                {entry.estimated ? "≈ " : ""}
+                {formatMoney(value.amount)}
+              </p>
+              <p className="t-meta text-muted-foreground">
+                {entry.hint}
+                {entry.current ? " · situation actuelle" : " · sur la période"}
+              </p>
             </button>
           );
         })}

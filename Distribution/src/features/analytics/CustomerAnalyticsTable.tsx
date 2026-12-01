@@ -39,7 +39,7 @@ export function CustomerAnalyticsTable({ query, onShowItems }: { query: Analytic
     },
     {
       id: "revenue",
-      header: "CA HT",
+      header: "CA livré HT",
       width: "120px",
       align: "right",
       numeric: true,
@@ -56,7 +56,10 @@ export function CustomerAnalyticsTable({ query, onShowItems }: { query: Analytic
       sortValue: (row) => row.margin,
       cell: (row) => (
         <div>
-          <p className={row.margin < 0 ? "font-medium text-red-700" : "font-medium"}>{formatMoney(row.margin)}</p>
+          <p className={row.margin < 0 ? "font-medium text-red-700" : "font-medium"} title={row.cost_estimated ? "Marge calculée en partie sur des coûts estimés" : undefined}>
+            {row.cost_estimated ? "≈ " : ""}
+            {formatMoney(row.margin)}
+          </p>
           <p className="t-meta text-muted-foreground">{formatPercent(row.margin_rate)}</p>
         </div>
       ),

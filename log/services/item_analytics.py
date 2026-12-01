@@ -11,13 +11,18 @@ from __future__ import annotations
 from datetime import timedelta
 from statistics import median
 
-from frappe.utils import date_diff, flt, getdate
+from frappe.utils import cint, date_diff, flt, getdate
 
 DEFAULT_DORMANT_DAYS = 90
 DEFAULT_LOW_COVER_DAYS = 7
 DEFAULT_OVERSTOCK_DAYS = 120
 DISCOUNT_ALERT_RATE = 0.10
 MAX_PERIOD_DAYS = 731
+# Au-delà de cette part du CA (lignes au coût inconnu), la marge n'est plus jugée exploitable.
+COST_INSUFFICIENT_SHARE = 0.5
+# Écart toléré (DA) entre le stock reconstitué depuis le Stock Ledger et zéro (arrondis de valorisation).
+STOCK_HISTORY_TOLERANCE = 1.0
+COST_STATUSES = ("historical", "partial", "insufficient")
 ABC_LIMITS = (("A", 0.80), ("B", 0.95))
 QUADRANTS = ("star", "locomotive", "pepite", "poids_mort")
 ALERT_TONES = {
@@ -64,11 +69,75 @@ def unit_cost(stock_qty=0, stock_value=0, valuation_rate=0, buying_price=0) -> f
 	return flt(valuation_rate) or flt(buying_price)
 
 
-def sales_cost(known_cost, unknown_qty, fallback_rate) -> tuple[float, bool]:
-	"""Coût des ventes : `incoming_rate` des BL, complété au coût actuel pour les lignes sans valorisation."""
-	if not flt(unknown_qty):
-		return flt(known_cost), False
-	return flt(known_cost) + flt(unknown_qty) * flt(fallback_rate), True
+def sales_cost(known_cost, unknown_qty, fallback_rate, unknown_lines=None) -> tuple[float, bool]:
+	"""Coût des ventes : `incoming_rate` des BL, complété au coût actuel pour les lignes sans valorisation.
+
+	`unknown_lines` (nombre de lignes sans coût) prime sur `unknown_qty` pour signaler l'estimation :
+	une vente et son retour au coût inconnu s'annulent en quantité mais restent des lignes estimées.
+	"""
+	estimated = bool(cint(unknown_lines)) if unknown_lines is not None else bool(flt(unknown_qty))
+	return flt(known_cost) + flt(unknown_qty) * flt(fallback_rate), estimated
+
+
+def cost_status(lines, unknown_lines, estimated_share, fallback_rate) -> str | None:
+	"""Fiabilité de la marge : historique, partiellement estimée, ou données insuffisantes.
+
+	Insuffisant = plus de la moitié du CA au coût inconnu, ou aucun coût actuel pour l'estimer.
+	"""
+	if not cint(lines):
+		return None
+	if not cint(unknown_lines):
+		return "historical"
+	if flt(fallback_rate) <= 0 or flt(estimated_share) > COST_INSUFFICIENT_SHARE:
+		return "insufficient"
+	return "partial"
+
+
+def cost_quality(sales: dict | None, fallback_rate) -> dict:
+	"""Qualité des coûts d'un ensemble de lignes de BL (agrégées par `SALES_COLUMNS`)."""
+	sales = sales or {}
+	lines, unknown_lines = cint(sales.get("lines")), cint(sales.get("unknown_lines"))
+	gross, unknown_revenue = flt(sales.get("gross_revenue")), flt(sales.get("unknown_revenue"))
+	share = unknown_revenue / gross if gross > 0 else (1.0 if unknown_lines else 0.0)
+	return {
+		"cost_estimated_lines": unknown_lines,
+		"cost_estimated_share": _round(share, 4) if lines else None,
+		"cost_estimated_amount": _round(abs(flt(sales.get("unknown_qty")) * flt(fallback_rate))),
+		"cost_estimated_revenue": _round(unknown_revenue),
+		"cost_coverage": _round(1 - share, 4) if lines else None,
+		"cost_status": cost_status(lines, unknown_lines, share, fallback_rate),
+		"gross_revenue": _round(gross),
+	}
+
+
+def stock_average(current: dict | None, movements: dict | None, *, days: int) -> dict:
+	"""Stock moyen pondéré par le temps sur la période, reconstitué à rebours depuis le stock actuel.
+
+	`current` = Bin (qty, value) ; `movements` = agrégats du Stock Ledger depuis le début de période :
+	- `value_since` / `qty_since` : variations datées du premier jour de la période ou après ;
+	- `value_after` / `qty_after` : variations datées après la fin de période ;
+	- `value_weight` / `qty_weight` : Σ variation x min(jours écoulés depuis le début, durée).
+
+	Valeur fin de journée t : V(t) = V_actuelle - Σ variations postérieures à t. La moyenne des V(t)
+	sur les N jours vaut V_actuelle - value_weight / N (chaque variation pèse les jours qui la précèdent
+	dans la période). Le stock d'ouverture est donc pris en compte même sans mouvement.
+	"""
+	current, movements = current or {}, movements or {}
+	n = max(days, 1)
+	value, qty = flt(current.get("value")), flt(current.get("qty"))
+	opening_value = value - flt(movements.get("value_since"))
+	closing_value = value - flt(movements.get("value_after"))
+	average_value = value - flt(movements.get("value_weight")) / n
+	average_qty = qty - flt(movements.get("qty_weight")) / n
+	tolerance = STOCK_HISTORY_TOLERANCE + abs(value) * 0.001
+	available = min(opening_value, closing_value, average_value) >= -tolerance
+	return {
+		"average_stock_value": _round(max(average_value, 0)) if available else None,
+		"average_stock_qty": _round(max(average_qty, 0), 3) if available else None,
+		"opening_stock_value": _round(max(opening_value, 0)) if available else None,
+		"closing_stock_value": _round(max(closing_value, 0)) if available else None,
+		"stock_history_available": available,
+	}
 
 
 def abc_classes(values: dict[str, float]) -> dict[str, str]:
@@ -112,6 +181,31 @@ def quadrant(row: dict, thresholds: dict) -> str | None:
 	return "locomotive" if fast else "poids_mort"
 
 
+def discount_metrics(sales: dict | None) -> dict:
+	"""Remises réellement accordées, d'après le tarif enregistré sur chaque ligne de BL.
+
+	Remise = Σ tarif de la ligne x qté - CA net (remise ligne et remise globale répartie comprises).
+	Les lignes issues d'une règle de prix ou gratuites sont des promotions ; le reste est commercial.
+	Les lignes sans tarif enregistré sont exclues (`discount_coverage` = part du CA couverte).
+	"""
+	sales = sales or {}
+	list_amount = flt(sales.get("list_amount"))
+	priced = flt(sales.get("priced_revenue"))
+	discount = list_amount - priced if list_amount > 0 else 0.0
+	promo = flt(sales.get("promo_discount")) if list_amount > 0 else 0.0
+	commercial = discount - promo
+	revenue = flt(sales.get("revenue"))
+	return {
+		"list_amount": _round(list_amount),
+		"discount": _round(discount / list_amount, 4) if list_amount > 0 else None,
+		"discount_amount": _round(discount),
+		"promo_discount_amount": _round(promo),
+		"commercial_discount_amount": _round(commercial),
+		"commercial_discount": _round(commercial / list_amount, 4) if list_amount > 0 else None,
+		"discount_coverage": _round(priced / revenue, 4) if revenue > 0 and list_amount > 0 else None,
+	}
+
+
 def item_metrics(
 	item: dict,
 	sales: dict | None,
@@ -124,13 +218,23 @@ def item_metrics(
 	expiry: dict | None = None,
 	list_price=None,
 	buying_price=None,
+	stock_history: dict | None = None,
+	customer_scope=False,
 ) -> dict:
-	"""Indicateurs d'un article sur la période (ventes nettes des retours, coût réel des BL)."""
+	"""Indicateurs d'un article sur la période (ventes nettes des retours, coût réel des BL).
+
+	Rotation et GMROI rapportent la période au stock moyen de la période (`stock_history`, issu de
+	`stock_average`) ; la couverture et les alertes restent sur le stock actuel. Sous filtre client,
+	les ventes ne concernent qu'un client : rotation, GMROI et couverture n'ont plus de sens.
+	"""
 	sales, stock, previous, expiry = sales or {}, stock or {}, previous or {}, expiry or {}
+	history = stock_history or {}
 	stock_qty, stock_value = flt(stock.get("qty")), flt(stock.get("value"))
 	cost_now = unit_cost(stock_qty, stock_value, item.get("valuation_rate"), buying_price)
 	qty, revenue = flt(sales.get("qty")), flt(sales.get("revenue"))
-	cost, estimated = sales_cost(sales.get("known_cost"), sales.get("unknown_qty"), cost_now)
+	cost, estimated = sales_cost(
+		sales.get("known_cost"), sales.get("unknown_qty"), cost_now, sales.get("unknown_lines")
+	)
 	prev_cost, _ = sales_cost(previous.get("known_cost"), previous.get("unknown_qty"), cost_now)
 	margin = revenue - cost
 	prev_margin = flt(previous.get("revenue")) - prev_cost
@@ -138,9 +242,11 @@ def item_metrics(
 	daily_qty = qty / max(days, 1)
 	avg_price = _ratio(revenue, qty) if qty > 0 else None
 	list_price = flt(list_price) or None
-	discount = 1 - avg_price / list_price if avg_price and list_price else None
-	discount_loss = max(list_price * qty - revenue, 0) if list_price and qty > 0 else 0
+	price_gap = 1 - avg_price / list_price if avg_price and list_price else None
 	last_sale = str(getdate(last_sale)) if last_sale else None
+	average_value = None if customer_scope else history.get("average_stock_value")
+	history_available = bool(history.get("stock_history_available")) and not customer_scope
+	turns_base = average_value if history_available and flt(average_value) > 0 else None
 	return {
 		"item_code": item.get("name"),
 		"item_name": item.get("item_name") or item.get("name"),
@@ -155,19 +261,23 @@ def item_metrics(
 		"margin_rate": _round(_ratio(margin, revenue), 4) if revenue > 0 else None,
 		"markup": _round(_ratio(margin, cost), 4) if cost > 0 else None,
 		"cost_estimated": estimated,
+		**cost_quality(sales, cost_now),
 		"customers": int(flt(sales.get("customers"))),
 		"deliveries": int(flt(sales.get("deliveries"))),
 		"avg_price": _round(avg_price),
 		"list_price": _round(list_price),
 		"buying_price": _round(flt(buying_price) or None),
 		"unit_cost": _round(cost_now),
-		"discount": _round(discount, 4),
-		"discount_loss": _round(discount_loss),
+		**discount_metrics(sales),
+		"price_gap": _round(price_gap, 4),
 		"stock_qty": _round(stock_qty, 3),
 		"stock_value": _round(stock_value),
-		"cover_days": _round(stock_qty / daily_qty, 1) if daily_qty > 0 else None,
-		"rotation": _round(cost * annual / stock_value, 2) if stock_value > 0 else None,
-		"gmroi": _round(margin * annual / stock_value, 2) if stock_value > 0 else None,
+		"average_stock_value": average_value,
+		"average_stock_qty": None if customer_scope else history.get("average_stock_qty"),
+		"stock_history_available": history_available,
+		"cover_days": _round(stock_qty / daily_qty, 1) if daily_qty > 0 and not customer_scope else None,
+		"rotation": _round(cost * annual / turns_base, 2) if turns_base else None,
+		"gmroi": _round(margin * annual / turns_base, 2) if turns_base else None,
 		"last_sale": last_sale,
 		"days_since_last_sale": date_diff(getdate(today), getdate(last_sale)) if last_sale else None,
 		"expiring_qty": _round(flt(expiry.get("qty")), 3),
@@ -189,41 +299,59 @@ def item_alerts(
 	overstock_days=DEFAULT_OVERSTOCK_DAYS,
 	stock_alerts=True,
 ) -> list[dict]:
-	"""Alertes chiffrées : `impact` en DA (perte, argent immobilisé ou marge en jeu), `value` = mesure affichée."""
+	"""Alertes chiffrées : `impact` en DA (perte, argent immobilisé ou marge en jeu), `value` = mesure affichée.
+
+	`estimated` signale un montant calculé en partie sur des coûts estimés. Une marge aux données
+	insuffisantes ne déclenche pas d'alerte de perte : seule l'alerte de fiabilité est émise.
+	"""
 	alerts = []
 	qty, margin = flt(row.get("qty")), flt(row.get("margin"))
 	stock_qty, stock_value = flt(row.get("stock_qty")), flt(row.get("stock_value"))
 	cover = row.get("cover_days")
 	monthly_margin = margin / max(days, 1) * 30
+	status = row.get("cost_status")
 
-	def add(code, impact, value=None):
+	def add(code, impact, value=None, *, tone=None, estimated=False):
 		alerts.append(
-			{"code": code, "tone": ALERT_TONES[code], "impact": _round(max(flt(impact), 0)), "value": value}
+			{
+				"code": code,
+				"tone": tone or ALERT_TONES[code],
+				"impact": _round(max(flt(impact), 0)),
+				"value": value,
+				"estimated": estimated,
+			}
 		)
 
-	if qty > 0 and margin < 0:
-		add("negative_margin", -margin, row.get("margin_rate"))
+	if qty > 0 and margin < 0 and status != "insufficient":
+		add("negative_margin", -margin, row.get("margin_rate"), estimated=status == "partial")
 	list_price, unit = flt(row.get("list_price")), flt(row.get("unit_cost"))
 	if list_price and unit and list_price < unit:
 		add(
 			"price_below_cost",
 			(unit - list_price) * qty / max(days, 1) * 30,
 			_round(list_price / unit - 1, 4),
+			estimated=True,
 		)
-	if row.get("discount") is not None and row["discount"] >= DISCOUNT_ALERT_RATE:
-		add("discount", row.get("discount_loss"), row["discount"])
+	commercial = row.get("commercial_discount")
+	if commercial is not None and commercial >= DISCOUNT_ALERT_RATE:
+		add("discount", row.get("commercial_discount_amount"), commercial)
 	if stock_alerts:
 		last = row.get("days_since_last_sale")
 		if stock_qty > 0 and (last is None or last >= dormant_days):
 			add("dormant", stock_value, last)
 		elif cover is not None and qty > 0 and cover < low_cover_days:
-			add("low_cover", monthly_margin, cover)
+			add("low_cover", monthly_margin, cover, estimated=True)
 		elif cover is not None and cover > overstock_days and stock_value > 0:
 			add("overstock", stock_value * (1 - overstock_days / cover), cover)
 		if flt(row.get("expiring_value")) > 0:
-			add("expiry", row.get("expiring_value"), row.get("next_expiry"))
+			add("expiry", row.get("expiring_value"), row.get("next_expiry"), estimated=True)
 	if row.get("cost_estimated"):
-		add("estimated_cost", 0)
+		add(
+			"estimated_cost",
+			0,
+			row.get("cost_estimated_share"),
+			tone="warning" if status == "insufficient" else "neutral",
+		)
 	return alerts
 
 
@@ -245,7 +373,9 @@ def finalize_items(rows: list[dict], *, days: int, stock_alerts=True, **threshol
 	return matrix
 
 
-def totals(rows: list[dict], *, days: int) -> dict:
+def totals(rows: list[dict], *, days: int, customer_scope=False) -> dict:
+	"""Totaux de la sélection. GMROI et rotation = Σ marges (ou coûts) / Σ stocks moyens,
+	sur les seuls articles dont l'historique de stock est exploitable (jamais une moyenne de ratios)."""
 	revenue = sum(flt(row.get("revenue")) for row in rows)
 	cost = sum(flt(row.get("cost")) for row in rows)
 	margin = revenue - cost
@@ -253,6 +383,19 @@ def totals(rows: list[dict], *, days: int) -> dict:
 	prev_revenue = sum(flt(row.get("prev_revenue")) for row in rows)
 	prev_margin = sum(flt(row.get("prev_margin")) for row in rows)
 	annual = 365 / max(days, 1)
+	tracked = [row for row in rows if row.get("stock_history_available")]
+	average_stock = sum(flt(row.get("average_stock_value")) for row in tracked)
+	tracked_cost = sum(flt(row.get("cost")) for row in tracked)
+	tracked_margin = sum(flt(row.get("revenue")) - flt(row.get("cost")) for row in tracked)
+	turns = not customer_scope and average_stock > 0
+	gross = sum(flt(row.get("gross_revenue")) for row in rows)
+	estimated_revenue = sum(flt(row.get("cost_estimated_revenue")) for row in rows)
+	estimated_lines = sum(cint(row.get("cost_estimated_lines")) for row in rows)
+	lines = sum(1 for row in rows if row.get("cost_status"))
+	share = estimated_revenue / gross if gross > 0 else 0.0
+	list_amount = sum(flt(row.get("list_amount")) for row in rows)
+	discount_amount = sum(flt(row.get("discount_amount")) for row in rows)
+	commercial = sum(flt(row.get("commercial_discount_amount")) for row in rows)
 	return {
 		"revenue": _round(revenue),
 		"cost": _round(cost),
@@ -260,8 +403,25 @@ def totals(rows: list[dict], *, days: int) -> dict:
 		"margin_rate": _round(_ratio(margin, revenue), 4) if revenue > 0 else None,
 		"markup": _round(_ratio(margin, cost), 4) if cost > 0 else None,
 		"stock_value": _round(stock_value),
-		"rotation": _round(cost * annual / stock_value, 2) if stock_value > 0 else None,
-		"gmroi": _round(margin * annual / stock_value, 2) if stock_value > 0 else None,
+		"average_stock_value": _round(average_stock) if not customer_scope else None,
+		"rotation": _round(tracked_cost * annual / average_stock, 2) if turns else None,
+		"gmroi": _round(tracked_margin * annual / average_stock, 2) if turns else None,
+		"items_without_stock_history": 0
+		if customer_scope
+		else sum(1 for row in rows if not row.get("stock_history_available") and flt(row.get("qty"))),
+		"cost_quality": {
+			"estimated_lines": estimated_lines,
+			"estimated_items": sum(1 for row in rows if row.get("cost_estimated")),
+			"estimated_share": _round(share, 4) if gross > 0 else None,
+			"estimated_amount": _round(sum(flt(row.get("cost_estimated_amount")) for row in rows)),
+			"coverage": _round(1 - share, 4) if gross > 0 else None,
+			"status": cost_status(lines, estimated_lines, share, 1),
+			"insufficient_items": sum(1 for row in rows if row.get("cost_status") == "insufficient"),
+		},
+		"discount_amount": _round(discount_amount),
+		"commercial_discount_amount": _round(commercial),
+		"promo_discount_amount": _round(discount_amount - commercial),
+		"discount": _round(discount_amount / list_amount, 4) if list_amount > 0 else None,
 		"prev_revenue": _round(prev_revenue),
 		"prev_margin": _round(prev_margin),
 		"revenue_delta": _round(_delta(revenue, prev_revenue), 4),
@@ -326,6 +486,7 @@ def customer_metrics(
 		"cost": _round(cost),
 		"margin": _round(margin),
 		"margin_rate": _round(_ratio(margin, revenue), 4) if revenue > 0 else None,
+		"cost_estimated": any(line.get("cost_estimated") for line in lines),
 		"items": sum(1 for line in lines if flt(line.get("qty")) > 0),
 		"deliveries": int(flt(deliveries)),
 		"avg_basket": _round(_ratio(revenue, deliveries)) if flt(deliveries) else None,
