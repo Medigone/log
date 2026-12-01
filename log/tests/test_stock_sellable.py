@@ -11,6 +11,7 @@ import frappe
 
 from log import pick_list_ops, stock_reservation, stock_sellable
 from log.services import stock_position
+from log.tests.db_stub import fake_db
 
 TODAY = "2026-10-05"
 WAREHOUSES = {
@@ -95,7 +96,7 @@ class TestSellableStock(unittest.TestCase):
 		db = MagicMock()
 		db.get_value.return_value = "CO"
 		with (
-			patch.object(frappe.local, "db", db, create=True),
+			fake_db(db),
 			patch.object(stock_sellable, "sellable_warehouses", return_value={"Dépôt - CO"}),
 			patch.object(
 				stock_sellable,
@@ -110,7 +111,7 @@ class TestSellableStock(unittest.TestCase):
 	def test_non_sellable_configuration_is_empty_until_configured(self):
 		db = MagicMock()
 		db.exists.return_value = False
-		with patch.object(frappe.local, "db", db, create=True):
+		with fake_db(db):
 			self.assertEqual(stock_sellable.non_sellable_warehouses(), {})
 
 
@@ -241,7 +242,7 @@ class TestReservationRules(unittest.TestCase):
 
 	def test_lock_query_uses_for_update_in_a_stable_order(self, _throw):
 		db = MagicMock()
-		with patch.object(frappe.local, "db", db, create=True):
+		with fake_db(db):
 			stock_reservation._lock_stock(["B", "A", "A"], "Dépôt - CO")
 		query, values = db.sql.call_args.args
 		self.assertIn("for update", query)
@@ -253,7 +254,7 @@ class TestReservationRules(unittest.TestCase):
 		db.has_column.return_value = True
 		db.sql.return_value = [frappe._dict(name="SOI-1", item_code="A", reserved=8)]
 		with (
-			patch.object(frappe.local, "db", db, create=True),
+			fake_db(db),
 			patch.object(stock_reservation, "consumed_qty_by_so_item", return_value={"SOI-1": 3}),
 		):
 			result = stock_reservation.order_open_reservations("SO-1", "Dépôt - CO", ["A"])
@@ -376,7 +377,7 @@ class TestUncoveredReservations(unittest.TestCase):
 			)
 		]
 		with (
-			patch.object(frappe.local, "db", db, create=True),
+			fake_db(db),
 			patch.object(stock_reservation, "consumed_qty_by_so_item", return_value={}),
 			patch.object(stock_sellable, "_bin_rows", return_value=[_bin("A", "Dépôt - CO", 5)]),
 			patch.object(stock_sellable, "expired_by_warehouse", return_value={("A", "Dépôt - CO"): 5}),

@@ -2,6 +2,7 @@ import unittest
 from datetime import date
 
 from log.services import pilotage as pl
+from log.tests.db_stub import fake_db
 
 TODAY = date(2026, 10, 5)
 
@@ -187,7 +188,7 @@ class TestUnreservedShortageQuery(unittest.TestCase):
 			)
 		]
 		with (
-			patch.object(frappe.local, "db", db, create=True),
+			fake_db(db),
 			patch.object(stock_reservation, "consumed_qty_by_so_item", return_value={"L1": 4}) as consumed,
 		):
 			result = pilotage_ops._unreserved_shortage("CO")
@@ -199,14 +200,12 @@ class TestUnreservedShortageQuery(unittest.TestCase):
 		self.assertEqual(result, {"lines": 1, "orders": 1, "value": 200})
 
 	def test_missing_reservation_field_means_no_shortage(self):
-		from unittest.mock import MagicMock, patch
-
-		import frappe
+		from unittest.mock import MagicMock
 
 		from log import pilotage_ops
 
 		db = MagicMock()
 		db.has_column.return_value = False
-		with patch.object(frappe.local, "db", db, create=True):
+		with fake_db(db):
 			self.assertEqual(pilotage_ops._unreserved_shortage("CO"), {"lines": 0, "orders": 0, "value": 0.0})
 		db.sql.assert_not_called()

@@ -11,6 +11,7 @@ from log.item_analytics_ops import _by_item, _period, get_item_analytics
 from log.services import analytics_decisions as decisions
 from log.services import analytics_settings, stock_position
 from log.services import item_analytics as ia
+from log.tests.db_stub import fake_db
 
 TODAY = "2026-10-05"
 
@@ -309,7 +310,7 @@ class TestStockAverage(unittest.TestCase):
 	def test_movement_query_is_a_single_aggregate(self):
 		db = MagicMock()
 		db.sql.return_value = []
-		with patch.object(frappe.local, "db", db, create=True):
+		with fake_db(db):
 			from log.item_analytics_ops import _stock_movements
 
 			_stock_movements("CO", "2026-09-01", "2026-09-10")
@@ -875,7 +876,7 @@ class TestStockPosition(unittest.TestCase):
 			),
 		]
 		with (
-			patch.object(frappe.local, "db", db, create=True),
+			fake_db(db),
 			patch.object(stock_reservation, "consumed_qty_by_so_item", return_value={}),
 		):
 			lines = stock_reservation.open_commitment_lines("CO1", {"Dépôt CO1"}, ["A"])
@@ -938,7 +939,7 @@ class TestStockPosition(unittest.TestCase):
 				),
 			],
 		]
-		with patch.object(frappe.local, "db", db, create=True):
+		with fake_db(db):
 			rows = stock_position.batch_balances("CO", ["A"])
 		for call in db.sql.call_args_list:
 			self.assertIn("sle.company = %(company)s", call.args[0])
@@ -1366,7 +1367,7 @@ class TestBenchmark(unittest.TestCase):
 			return {"items": [{"item_code": "A"}]}
 
 		with (
-			patch.object(frappe.local, "db", db, create=True),
+			fake_db(db),
 			patch.object(analytics_benchmark.frappe, "set_user"),
 			patch.object(analytics_benchmark, "nowdate", return_value=TODAY),
 			patch.object(item_analytics_ops, "get_item_analytics", side_effect=endpoint),
