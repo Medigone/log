@@ -141,8 +141,8 @@ Définitions de `log/services/stock_position.py`. Les engagements viennent de `s
 
 Pour un article témoin, comparer **Disponible à la vente** avec la quantité proposée à la réservation dans l'écran de saisie de commande, en additionnant tous les dépôts.
 
-- Sans lot périmé au dépôt, les deux valeurs doivent concorder.
-- Avec des lots périmés, Analyses affiche moins, car la saisie de commande ne retire pas les lots périmés. Cet écart est volontaire. Le plan d'alignement est dans `docs/analyses/PLAN_STOCK_VENDABLE.md`.
+- Depuis l'alignement du stock vendable (`log/stock_sellable.py`), les deux valeurs concordent, y compris avec des lots périmés.
+- Un écart doit être signalé. La checklist complète est dans `docs/analyses/RECETTE.md`.
 
 ## 5. Lots et péremption FEFO (lots 2 et 2.1)
 

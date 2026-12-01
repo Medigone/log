@@ -7,8 +7,14 @@ import { StatusBadge } from "@/components/ui/status-badge";
 import { formatPercent } from "@/features/analytics/analyticsShared";
 import { BarList, ErrorNote, Panel, PeriodToolbar, RefreshButton } from "@/features/pilotage/PilotageParts";
 import { usePeriod } from "@/features/pilotage/usePeriod";
-import { useStockOperations, type InventoryGap, type StockOperations } from "@/shared/api/pilotage";
-import { formatMoney, formatShortDate } from "@/shared/format";
+import {
+  useStockOperations,
+  useUncoveredReservations,
+  type InventoryGap,
+  type StockOperations,
+  type UncoveredReservation,
+} from "@/shared/api/pilotage";
+import { formatMoney, formatQuantity, formatShortDate } from "@/shared/format";
 
 type ExpiryRow = StockOperations["expiry"]["items"][number];
 
@@ -144,6 +150,8 @@ export function StockOperationsPage() {
         </Panel>
       </div>
 
+      <UncoveredReservationsPanel />
+
       <Panel
         title="Écarts d’inventaire"
         hint={
@@ -155,5 +163,85 @@ export function StockOperationsPage() {
         <DataTable label="Écarts d’inventaire" columns={inventoryColumns} rows={result?.inventories ?? []} rowKey={(row) => row.name} rowTone={(row) => (row.net < 0 ? "danger" : undefined)} />
       </Panel>
     </>
+  );
+}
+
+const uncoveredColumns: Array<DataTableColumn<UncoveredReservation>> = [
+  {
+    id: "item",
+    header: "Article",
+    cell: (row) => (
+      <div className="min-w-0">
+        <p className="truncate font-medium">{row.item_name}</p>
+        <p className="truncate t-meta text-subtle">
+          {row.warehouse}
+          {row.warehouse_sellable ? "" : " · entrepôt non commercialisable"}
+        </p>
+      </div>
+    ),
+  },
+  { id: "physical", header: "Physique", width: "100px", align: "right", numeric: true, hideBelow: "md", cell: (row) => formatQuantity(row.physical_qty) },
+  {
+    id: "expired",
+    header: "Périmé",
+    width: "90px",
+    align: "right",
+    numeric: true,
+    hideBelow: "md",
+    cell: (row) => (row.expired_qty ? <span className="text-red-700">{formatQuantity(row.expired_qty)}</span> : "—"),
+  },
+  { id: "sellable", header: "Vendable", width: "100px", align: "right", numeric: true, cell: (row) => formatQuantity(row.sellable_qty) },
+  { id: "reserved", header: "Réservé", width: "100px", align: "right", numeric: true, cell: (row) => formatQuantity(row.reserved_qty) },
+  {
+    id: "deficit",
+    header: "Non couvert",
+    width: "110px",
+    align: "right",
+    numeric: true,
+    sortValue: (row) => row.deficit_qty,
+    cell: (row) => <span className="font-medium text-red-700">{formatQuantity(row.deficit_qty)}</span>,
+  },
+  {
+    id: "orders",
+    header: "Commandes",
+    hideBelow: "lg",
+    cell: (row) => (
+      <span className="flex flex-wrap gap-1">
+        {row.orders.map((order) => (
+          <Link key={order.order} to={`/commandes/${encodeURIComponent(order.order)}`} className="t-meta text-brand-700 hover:underline">
+            {order.order}
+          </Link>
+        ))}
+      </span>
+    ),
+  },
+];
+
+/** Réservations à revoir : aucune commande n'est modifiée automatiquement. */
+function UncoveredReservationsPanel() {
+  const { data, error } = useUncoveredReservations();
+  const result = data?.message;
+  return (
+    <Panel
+      title="Réservations non couvertes"
+      hint={
+        result?.totals.lines
+          ? `${result.totals.lines} article(s) · ${result.totals.orders} commande(s) · situation actuelle`
+          : "réservations ouvertes face au stock vendable (lots périmés exclus)"
+      }
+    >
+      {error ? <ErrorNote error={error} /> : null}
+      <DataTable
+        label="Réservations non couvertes"
+        columns={uncoveredColumns}
+        rows={result?.rows ?? []}
+        rowKey={(row) => `${row.item_code}|${row.warehouse}`}
+        defaultSort={{ id: "deficit", direction: "desc" }}
+        empty={<p className="py-6 text-center text-sm text-muted-foreground">Toutes les réservations ouvertes sont couvertes par du stock vendable.</p>}
+      />
+      <p className="t-meta text-muted-foreground">
+        Lecture seule : ces commandes restent inchangées. Réduire ou déplacer une réservation se fait depuis la commande.
+      </p>
+    </Panel>
   );
 }

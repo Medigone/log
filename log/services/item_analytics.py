@@ -392,7 +392,7 @@ def item_metrics(
 	`stock_average`) ; la couverture et les alertes restent sur le stock actuel. Sous filtre client,
 	les ventes ne concernent qu'un client : rotation, GMROI et couverture n'ont plus de sens.
 
-	Situation actuelle (hors filtre client) : `position` (`stock_position.position`), `batches` (lots
+	Situation actuelle (hors filtre client) : `position` (`stock_position.stock_positions`), `batches` (lots
 	des dépôts, pour le risque FEFO), `purchase_orders` (reste à recevoir) et `assignments` (lots
 	affectés aux lignes de commande) ; `thresholds` = `analytics_settings.engine_thresholds`.
 	"""

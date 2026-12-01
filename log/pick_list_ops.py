@@ -121,20 +121,32 @@ def _bundle_item_codes(item_codes):
 
 
 def _company_available_qty(item_codes, company) -> dict[str, float]:
+	"""Stock vendable de la société par article (`log.stock_sellable`) : dépôts commercialisables,
+	lots périmés et stock chargé en véhicule exclus. Les réservations ne sont pas déduites ici."""
 	if not item_codes or not company:
 		return {}
-	rows = frappe.db.sql(
-		"""
-		SELECT bin.item_code, SUM(bin.actual_qty) AS qty
-		FROM `tabBin` bin
-		INNER JOIN `tabWarehouse` warehouse ON warehouse.name = bin.warehouse
-		WHERE bin.item_code IN %(items)s AND warehouse.company = %(company)s
-		GROUP BY bin.item_code
-		""",
-		{"items": list(item_codes), "company": company},
-		as_dict=True,
-	)
-	return {row.item_code: flt(row.qty) for row in rows}
+	from log.stock_sellable import company_sellable_qty
+
+	return company_sellable_qty(item_codes, company)
+
+
+def _unsellable_hint(item_codes, company) -> dict[str, str]:
+	"""Explication par article quand du stock existe mais n'est pas vendable (périmé, véhicule…)."""
+	from log.stock_reservation import _qty
+	from log.stock_sellable import stock_breakdown
+
+	hints = {}
+	for code, entry in stock_breakdown(company, item_codes).items():
+		parts = []
+		if entry["expired_qty"] > 0:
+			parts.append(_("{0} en lots périmés").format(_qty(entry["expired_qty"])))
+		if entry["vehicle_qty"] > 0:
+			parts.append(_("{0} chargé(s) en véhicule").format(_qty(entry["vehicle_qty"])))
+		if entry["non_sellable_qty"] > 0:
+			parts.append(_("{0} en entrepôt non commercialisable").format(_qty(entry["non_sellable_qty"])))
+		if parts:
+			hints[code] = ", ".join(parts)
+	return hints
 
 
 def stock_shortages_for_items(items, *, available_by_item: dict[str, float], bundle_codes=None) -> list[dict]:
@@ -279,6 +291,7 @@ def _throw_if_no_available_stock(so_name):
 		available_by_item=_company_available_qty(item_codes, so.company),
 		bundle_codes=_bundle_item_codes(item_codes),
 	)
+	hints = _unsellable_hint({row["item_code"] for row in shortages if row.get("item_code")}, so.company)
 	details = "; ".join(
 		_("{0} : {1} demandé, {2} disponible{3}").format(
 			row["item_name"],
@@ -286,6 +299,7 @@ def _throw_if_no_available_stock(so_name):
 			flt(row["available"], 3),
 			f" ({row['warehouse']})" if row.get("warehouse") else "",
 		)
+		+ (f" — {hints[row['item_code']]}" if row.get("item_code") in hints else "")
 		for row in shortages
 	)
 	frappe.throw(

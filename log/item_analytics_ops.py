@@ -23,6 +23,7 @@ from log.receipt_ops import _buying_price_list, _default_company, _selling_price
 from log.services import analytics_settings
 from log.services import item_analytics as ia
 from log.services import stock_position as sp
+from log.stock_sellable import classify_warehouses
 from log.utils.batches import expiry_threshold_days
 
 DEFAULT_PERIOD_DAYS = 90
@@ -572,7 +573,7 @@ def get_item_analytics_detail(item_code, from_date=None, to_date=None):
 	customers.sort(key=lambda row: -row["revenue"])
 
 	# Lots de la société, par entrepôt (le `batch_qty` du lot est global, toutes sociétés confondues).
-	_leaves, depots = sp.company_warehouses(company)
+	warehouses = classify_warehouses(company)
 	batches = sorted(
 		sp.batch_balances(company, [item_code]), key=lambda row: (row["expiry_date"], row["batch_no"])
 	)
@@ -591,7 +592,8 @@ def get_item_analytics_detail(item_code, from_date=None, to_date=None):
 			{
 				"batch_no": row["batch_no"],
 				"warehouse": row["warehouse"],
-				"in_vehicle": row["warehouse"] not in depots,
+				"in_vehicle": row["warehouse"] in warehouses["vehicles"],
+				"non_sellable": row["warehouse"] in warehouses["non_sellable"],
 				"qty": flt(row["qty"], 3),
 				"expiry_date": row["expiry_date"],
 			}

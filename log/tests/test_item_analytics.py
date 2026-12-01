@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import frappe
 
-from log import stock_reservation
+from log import stock_reservation, stock_sellable
 from log.api.distribution import MANAGER_ROLES
 from log.item_analytics_ops import _by_item, _period, get_item_analytics
 from log.services import analytics_decisions as decisions
@@ -801,9 +801,20 @@ def _commit(name, ordered, reserved=0, *, out=0, delivery=None, order="SO-1", it
 	return stock_reservation.line_commitments([row], {name: out})[0]
 
 
+def _stock(physical, vehicles=0, expired=0):
+	"""Ligne de `stock_sellable.stock_breakdown` : vendable = physique - véhicules - périmé."""
+	return {
+		"physical_qty": physical,
+		"vehicle_qty": vehicles,
+		"non_sellable_qty": 0,
+		"expired_qty": expired,
+		"sellable_qty": max(physical - vehicles - expired, 0),
+	}
+
+
 def _pos(physical, vehicles=0, lines=(), expired=0):
 	return {
-		**stock_position.position(physical, vehicles, list(lines), expired),
+		**stock_position.position(_stock(physical, vehicles, expired), list(lines)),
 		"commitment_lines": list(lines),
 	}
 
@@ -811,7 +822,7 @@ def _pos(physical, vehicles=0, lines=(), expired=0):
 class TestStockPosition(unittest.TestCase):
 	def test_available_definitions(self):
 		# 100 au total dont 20 en véhicule, 5 périmés au dépôt ; une ligne réservée 30/30, une ligne 20 non réservée.
-		position = stock_position.position(100, 20, [_commit("L1", 30, 30), _commit("L2", 20)], 5)
+		position = stock_position.position(_stock(100, 20, 5), [_commit("L1", 30, 30), _commit("L2", 20)])
 		self.assertEqual(position["depot_qty"], 80)
 		self.assertEqual(position["sellable_qty"], 75)
 		self.assertEqual(position["reserved_qty"], 30)
@@ -824,7 +835,7 @@ class TestStockPosition(unittest.TestCase):
 		# Ligne 1 : réservation (8) au-delà du commandé (3), incohérente ; ligne 2 : 5 commandés sans réservation.
 		# max(Σ commandes, Σ réservations) = max(8, 8) = 8 masquerait la commande 2 ; par ligne : 8 + 5 = 13.
 		lines = [_commit("L1", 3, 8, order="SO-1"), _commit("L2", 5, order="SO-2")]
-		self.assertEqual(stock_position.position(10, 0, lines, 0)["net_available_qty"], -3)
+		self.assertEqual(stock_position.position(_stock(10), lines)["net_available_qty"], -3)
 
 	def test_line_commitment_deducts_what_left_the_depot(self):
 		# 10 commandés, 4 sortis, réservation stockée 8 (4 sortis + 4 ouverts) : reste 6, réservé 4.
@@ -890,11 +901,16 @@ class TestStockPosition(unittest.TestCase):
 			},
 			{"item_code": "A", "warehouse": "Dépôt", "qty": 9, "expiry_date": "2027-01-01", "batch_no": "L2"},
 		]
+		warehouses = {
+			"all": {"Dépôt", "Camion 1"},
+			"sellable": {"Dépôt"},
+			"non_sellable": set(),
+			"vehicles": {"Camion 1"},
+		}
 		with (
-			patch.object(
-				stock_position, "company_warehouses", return_value=(["Dépôt", "Camion 1"], {"Dépôt"})
-			),
-			patch.object(stock_position, "_bins", return_value=bins),
+			patch.object(stock_sellable, "classify_warehouses", return_value=warehouses),
+			patch.object(stock_sellable, "_bin_rows", return_value=bins),
+			patch.object(stock_position, "_receiving_warehouses", return_value=["Dépôt"]),
 			patch.object(
 				stock_position, "open_commitment_lines", return_value=[_commit("S1", 8, 6)]
 			) as read_commitments,

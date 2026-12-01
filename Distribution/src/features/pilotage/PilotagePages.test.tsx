@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   useCashOverview: vi.fn(),
   useDeliveryPerformance: vi.fn(),
   useStockOperations: vi.fn(),
+  useUncoveredReservations: vi.fn(),
   useCustomerInsights: vi.fn(),
   useObjectives: vi.fn(),
   save: vi.fn(),
@@ -83,6 +84,25 @@ describe("Pages de pilotage", () => {
         expiry: { buckets: { expired: 500, d30: 2000, d60: 0, d90: 1000 }, items: [{ item_code: "LAIT-1", item_name: "Lait 1er âge", qty: 4, value: 500, next_expiry: "2026-09-30", days: -5 }] },
       }),
     );
+    mocks.useUncoveredReservations.mockReturnValue(
+      ok({
+        rows: [
+          {
+            item_code: "LAIT-1",
+            item_name: "Lait 1er âge",
+            warehouse: "Magasin - MP",
+            physical_qty: 10,
+            expired_qty: 8,
+            sellable_qty: 2,
+            reserved_qty: 6,
+            deficit_qty: 4,
+            warehouse_sellable: true,
+            orders: [{ order: "SO-0001", customer: "Pharmacie Centrale", reserved_qty: 6, delivery_date: "2026-10-10" }],
+          },
+        ],
+        totals: { lines: 1, orders: 1, deficit_qty: 4 },
+      }),
+    );
     mocks.useCustomerInsights.mockReturnValue(
       ok({
         period,
@@ -124,6 +144,18 @@ describe("Pages de pilotage", () => {
       "href",
       "/inventaires/INV-1",
     );
+  });
+
+  it("Préparation & stock : réservations non couvertes par le stock vendable, en lecture seule", () => {
+    renderPage(<StockOperationsPage />);
+    const panel = screen.getByRole("region", { name: "Réservations non couvertes" });
+    const table = within(panel).getByRole("table", { name: "Réservations non couvertes" });
+    const row = within(table).getByText("Lait 1er âge").closest("tr") as HTMLElement;
+    expect(row).toHaveTextContent("Magasin - MP");
+    expect(row).toHaveTextContent("8");
+    expect(within(row).getByRole("link", { name: "SO-0001" })).toHaveAttribute("href", "/commandes/SO-0001");
+    expect(panel).toHaveTextContent("Lecture seule : ces commandes restent inchangées");
+    expect(panel).toHaveTextContent("1 article(s) · 1 commande(s)");
   });
 
   it("Clients & commercial : clients à risque, Store et commerciaux", () => {

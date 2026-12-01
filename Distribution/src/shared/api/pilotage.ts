@@ -198,6 +198,25 @@ export interface Objectives {
 
 export type ObjectivesInput = { month: string; notes?: string } & Partial<Record<ObjectiveKey, number | null>>;
 
+/** Réservations ouvertes que le stock vendable de leur entrepôt ne couvre plus (lecture seule). */
+export interface UncoveredReservation {
+  item_code: string;
+  item_name: string;
+  warehouse: string;
+  physical_qty: number;
+  expired_qty: number;
+  sellable_qty: number;
+  reserved_qty: number;
+  deficit_qty: number;
+  warehouse_sellable: boolean;
+  orders: Array<{ order: string; customer: string | null; reserved_qty: number; delivery_date: string | null }>;
+}
+
+export interface UncoveredReservations {
+  rows: UncoveredReservation[];
+  totals: { lines: number; orders: number; deficit_qty: number };
+}
+
 // --- Hooks ------------------------------------------------------------------------
 
 function usePeriodCall<T>(method: string, fromDate: string, toDate: string) {
@@ -222,4 +241,13 @@ export function useObjectives(month: string) {
 export function useSaveObjectives() {
   const { call, loading } = useFrappePostCall<FrappeMessage<Objectives>>(`${API}.save_objectives`);
   return { save: (payload: ObjectivesInput) => call({ payload }).then((res) => res.message), saving: loading };
+}
+
+export function useUncoveredReservations() {
+  return useFrappeGetCall<FrappeMessage<UncoveredReservations>>(
+    `${API}.get_uncovered_reservations`,
+    {},
+    "pilotage-uncovered-reservations",
+    STATIC,
+  );
 }

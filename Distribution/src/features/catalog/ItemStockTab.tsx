@@ -9,6 +9,15 @@ export function ItemStockTab({ item }: { item: CatalogItem }) {
   const columns: Array<DataTableColumn<ItemStockRow>> = [
     { id: "warehouse", header: "Entrepôt", cell: (row) => <span className="font-medium">{row.warehouse}</span> },
     { id: "actual", header: "En stock", width: "120px", align: "right", numeric: true, cell: (row) => <span className={STOCK_TONE.actual}>{formatQuantity(row.actual_qty)}</span> },
+    {
+      id: "expired",
+      header: "dont périmés",
+      width: "110px",
+      align: "right",
+      numeric: true,
+      hideBelow: "md",
+      cell: (row) => (row.expired_qty ? <span className="text-red-700">{formatQuantity(row.expired_qty)}</span> : "—"),
+    },
     { id: "reserved", header: "Réservé", width: "120px", align: "right", numeric: true, hideBelow: "sm", cell: (row) => <span className={STOCK_TONE.reserved}>{formatQuantity(row.reserved_qty)}</span> },
     { id: "ordered", header: "En commande", width: "120px", align: "right", numeric: true, cell: (row) => <span className={STOCK_TONE.ordered}>{formatQuantity(row.ordered_qty)}</span> },
     {

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import frappe
-from frappe.utils import cint, date_diff, getdate, nowdate
+from frappe.utils import cint, date_diff, flt, getdate, nowdate
 
 SETTINGS_DOCTYPE = "Parametres Livraison"
 THRESHOLD_FIELD = "seuil_dlc_proche_jours"
@@ -65,3 +65,83 @@ def batch_display(batch_names) -> dict[str, dict]:
 		}
 		for name, date in expiry.items()
 	}
+
+
+# --- Soldes de lots par société et entrepôt (source unique : Analyses, Pilotage, stock vendable) ----
+
+
+def batch_balances(company, item_codes) -> list[dict]:
+	"""Quantité par (article, lot, entrepôt) de la société, lots avec DLC, à partir du Stock Ledger.
+
+	Deux sources, comme `get_auto_batch_nos` d'ERPNext v16 : les bundles de lots (`Serial and Batch
+	Entry`, quantités signées) et l'ancien champ `Stock Ledger Entry.batch_no`. Les mouvements signés
+	des deux sources sont additionnés, puis seuls les soldes positifs sont gardés : un lot reçu par
+	l'ancien mécanisme (+100) et sorti par bundle (-70) vaut 30. Une écriture portant un bundle n'est
+	jamais relue par l'ancien champ (pas de double comptage, règle plus stricte qu'ERPNext).
+	Les lots désactivés restent comptés : leur stock est physiquement présent.
+	"""
+	codes = sorted({code for code in item_codes if code})
+	if not codes:
+		return []
+	values = {"company": company, "items": tuple(codes)}
+	bundled = frappe.db.sql(
+		"""
+		select sle.item_code, sbe.batch_no, sbe.warehouse, sum(sbe.qty) as qty, b.expiry_date
+		from `tabStock Ledger Entry` sle
+		join `tabSerial and Batch Entry` sbe on sbe.parent = sle.serial_and_batch_bundle
+		join `tabBatch` b on b.name = sbe.batch_no
+		where sle.is_cancelled = 0 and sle.company = %(company)s and sle.item_code in %(items)s
+			and b.expiry_date is not null
+		group by sle.item_code, sbe.batch_no, sbe.warehouse, b.expiry_date
+		""",
+		values,
+		as_dict=True,
+	)
+	legacy = frappe.db.sql(
+		"""
+		select sle.item_code, sle.batch_no, sle.warehouse, sum(sle.actual_qty) as qty, b.expiry_date
+		from `tabStock Ledger Entry` sle
+		join `tabBatch` b on b.name = sle.batch_no
+		where sle.is_cancelled = 0 and sle.company = %(company)s and sle.item_code in %(items)s
+			and coalesce(sle.serial_and_batch_bundle, '') = '' and b.expiry_date is not null
+		group by sle.item_code, sle.batch_no, sle.warehouse, b.expiry_date
+		""",
+		values,
+		as_dict=True,
+	)
+	return merge_batch_movements([*bundled, *legacy])
+
+
+def merge_batch_movements(rows) -> list[dict]:
+	"""Fusion des sommes signées par (article, lot, entrepôt) ; solde positif filtré après fusion."""
+	merged: dict[tuple, dict] = {}
+	for row in rows:
+		key = (row["item_code"], row["batch_no"], row["warehouse"])
+		entry = merged.setdefault(
+			key,
+			{
+				"item_code": row["item_code"],
+				"batch_no": row["batch_no"],
+				"warehouse": row["warehouse"],
+				"qty": 0.0,
+				"expiry_date": str(getdate(row["expiry_date"])),
+			},
+		)
+		entry["qty"] += flt(row["qty"])
+	return [{**row, "qty": round(row["qty"], 6)} for row in merged.values() if round(row["qty"], 6) > 0]
+
+
+def items_with_expiring_batches(limit_date, item_codes=None) -> set[str]:
+	"""Présélection : articles ayant un lot dont la DLC tombe avant `limit_date`.
+
+	Ne dépend ni de `Batch.batch_qty` (global toutes sociétés, et parfois faux sur des données
+	migrées) ni de `Batch.disabled` (un lot désactivé peut encore être en stock) : seule la DLC
+	compte. Les quantités réelles sont ensuite recalculées par `batch_balances`.
+	"""
+	filters = {"expiry_date": ["<=", limit_date]}
+	if item_codes is not None:
+		codes = sorted({code for code in item_codes if code})
+		if not codes:
+			return set()
+		filters["item"] = ["in", codes]
+	return set(frappe.get_all("Batch", filters=filters, pluck="item", distinct=True))

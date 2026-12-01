@@ -823,3 +823,20 @@ def save_objectives(payload):
 		doc.notes = cstr(data.get("notes")).strip()
 	doc.save(ignore_permissions=True)
 	return get_objectives(str(first))
+
+
+@frappe.whitelist()
+def get_uncovered_reservations():
+	"""Réservations ouvertes non couvertes par le stock vendable (lecture seule, aucune modification)."""
+	_require(MANAGER_ROLES)
+	from log.stock_sellable import uncovered_reservations
+
+	rows = uncovered_reservations(_default_company())
+	return {
+		"rows": rows,
+		"totals": {
+			"lines": len(rows),
+			"orders": len({order["order"] for row in rows for order in row["orders"]}),
+			"deficit_qty": round(sum(row["deficit_qty"] for row in rows), 3),
+		},
+	}

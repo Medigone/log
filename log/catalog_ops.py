@@ -292,17 +292,30 @@ def _has_stock_moves(item_code) -> bool:
 
 
 def _item_stock(item_code) -> list[dict]:
-	from log.stock_reservation import open_ordered_by_warehouse, open_reservations
+	"""Stock par entrepôt de la société : physique, vendable (`log.stock_sellable`), réservé, commandé.
 
+	Disponible = vendable − max(commandé, réservé) : les lots périmés et les entrepôts non
+	commercialisables (véhicules, transit, entrepôts déclarés) ne sont pas disponibles.
+	"""
+	from log.stock_reservation import open_ordered_by_warehouse, open_reservations
+	from log.stock_sellable import classify_warehouses, expired_by_warehouse, warehouse_sellable
+
+	company = _default_company()
+	warehouses = classify_warehouses(company)
 	bins = {
 		row.warehouse: row
 		for row in frappe.get_all(
 			"Bin",
-			filters={"item_code": item_code},
+			filters={"item_code": item_code, "warehouse": ["in", sorted(warehouses["all"]) or [""]]},
 			fields=["warehouse", "actual_qty", "projected_qty"],
 		)
 	}
-	ordered_by_warehouse = open_ordered_by_warehouse(item_code)
+	ordered_by_warehouse = {
+		warehouse: qty
+		for warehouse, qty in open_ordered_by_warehouse(item_code).items()
+		if not warehouse or warehouse in warehouses["all"]
+	}
+	expired = expired_by_warehouse(company, [item_code])
 	result = []
 	for warehouse in sorted(set(bins) | set(ordered_by_warehouse)):
 		row = bins.get(warehouse) or frappe._dict(actual_qty=0, projected_qty=0)
@@ -311,14 +324,18 @@ def _item_stock(item_code) -> list[dict]:
 		ordered = ordered_by_warehouse.get(warehouse, 0.0)
 		if not actual and not reserved and not ordered:
 			continue
+		expired_qty = expired.get((item_code, warehouse), 0.0)
+		sellable = warehouse_sellable(actual, expired_qty) if warehouse in warehouses["sellable"] else 0.0
 		result.append(
 			{
 				"warehouse": warehouse or _("Sans entrepôt"),
 				"actual_qty": actual,
+				"expired_qty": expired_qty,
+				"sellable_qty": sellable,
 				"reserved_qty": reserved,
 				"ordered_qty": ordered,
 				# Les réservations sont une partie du commandé : on ne les retranche pas deux fois.
-				"available_qty": actual - max(ordered, reserved),
+				"available_qty": sellable - max(ordered, reserved),
 				"projected_qty": flt(row.projected_qty),
 			}
 		)

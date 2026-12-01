@@ -46,6 +46,8 @@ export interface CommuneOption {
 
 export interface ItemStockOverview {
   actual_qty: number;
+  /** Stock vendable : lots périmés exclus (absent sur les anciennes réponses). */
+  sellable_qty?: number;
   reserved_qty: number;
   ordered_qty: number;
   net_qty: number;

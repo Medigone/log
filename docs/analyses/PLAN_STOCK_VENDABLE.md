@@ -1,7 +1,12 @@
 # Plan d'alignement du stock vendable : proposition à valider
 
-Statut : **proposition, rien n'est modifié dans les processus transactionnels.**
-Le module Analyses applique déjà les définitions cibles. Les processus de vente, de réservation et de préparation restent inchangés tant que ce plan n'est pas validé.
+Statut : **validé, puis implémenté** sur la branche `claude/hopeful-fermat-k8ndh2`, en attente de recette (`RECETTE.md`).
+
+Écarts par rapport à la proposition initiale, décidés à la validation :
+
+- le stock vendable exclut aussi le stock en véhicule et les entrepôts déclarés non commercialisables ;
+- la source unique est le module `log/stock_sellable.py` plutôt qu'une fonction de `stock_reservation.py`, pour éviter une dépendance circulaire ;
+- les entrepôts non commercialisables se déclarent dans `Parametres Livraison` (table « Entrepôts non commercialisables », vide par défaut).
 
 ## 1. Définitions cibles
 

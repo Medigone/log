@@ -7,7 +7,13 @@ Chaque ligne de commande porte `custom_qte_reservee` (unité de stock). Une rés
 ouverte tant que la marchandise n'a pas quitté le dépôt : elle est consommée par les BL soumis et
 par les BL brouillons déjà chargés dans un véhicule (`custom_stock_transferred`).
 
-Disponible = stock réel de l'entrepôt − réservations ouvertes des autres commandes.
+Disponible = stock vendable de l'entrepôt (`log.stock_sellable` : lots périmés exclus, 0 pour un
+entrepôt non commercialisable) − réservations ouvertes des autres commandes.
+
+Une réservation déjà posée par une commande sur un article et un entrepôt reste acquise : la
+modifier sans l'augmenter, ou la réduire, ne demande jamais de stock. Seules une réservation
+nouvelle (nouvelle ligne, autre article, autre entrepôt) et la part d'une augmentation sont
+contrôlées contre le disponible. Aucune réservation existante n'est annulée automatiquement.
 """
 
 from __future__ import annotations
@@ -17,6 +23,8 @@ from collections import defaultdict
 import frappe
 from frappe import _
 from frappe.utils import cint, flt
+
+from log.stock_sellable import sellable_stock
 
 RESERVED_FIELD = "custom_qte_reservee"
 CLOSED_ORDER_STATUSES = ("Closed", "Completed", "On Hold", "Cancelled")
@@ -128,11 +136,12 @@ def open_ordered_by_warehouse(item_code) -> dict[str, float]:
 
 
 def stock_overview(item_codes, warehouse) -> dict[str, dict]:
-	"""Stock, réservé, en commande et disponible net (stock − commandé) par article pour un entrepôt."""
+	"""Stock, vendable, réservé, en commande et disponible net (vendable − commandé) pour un entrepôt."""
 	codes = sorted({code for code in item_codes if code})
 	if not codes or not warehouse:
 		return {}
 	actual = actual_stock(codes, warehouse)
+	sellable = sellable_stock(codes, warehouse)
 	reserved = open_reservations(codes, warehouse)
 	ordered = {code: qty for (code, _wh), qty in _open_ordered(codes, warehouse).items()}
 	result = {}
@@ -141,10 +150,11 @@ def stock_overview(item_codes, warehouse) -> dict[str, dict]:
 		booked = reserved.get(code, 0.0)
 		result[code] = {
 			"actual_qty": actual.get(code, 0.0),
+			"sellable_qty": sellable.get(code, 0.0),
 			"reserved_qty": booked,
 			"ordered_qty": on_order,
 			# Les réservations sont une partie du commandé : on ne les retranche pas deux fois.
-			"net_qty": actual.get(code, 0.0) - max(on_order, booked),
+			"net_qty": sellable.get(code, 0.0) - max(on_order, booked),
 		}
 	return result
 
@@ -162,47 +172,112 @@ def actual_stock(item_codes, warehouse) -> dict[str, float]:
 
 
 def available_stock(item_codes, warehouse, exclude_order=None) -> dict[str, float]:
-	"""Stock réel − réservations ouvertes des autres commandes, par article."""
+	"""Stock vendable − réservations ouvertes des autres commandes, par article."""
 	codes = sorted({code for code in item_codes if code})
 	if not codes or not warehouse:
 		return {}
-	actual = actual_stock(codes, warehouse)
+	sellable = sellable_stock(codes, warehouse)
 	reserved = open_reservations(codes, warehouse, exclude_order)
-	return {code: actual.get(code, 0.0) - reserved.get(code, 0.0) for code in codes}
+	return {code: sellable.get(code, 0.0) - reserved.get(code, 0.0) for code in codes}
 
 
-def allocate_reservations(lines, warehouse, exclude_order=None, consumed=None) -> list[float]:
+def order_open_reservations(order, warehouse, item_codes) -> dict[str, float]:
+	"""Réservation encore ouverte d'une commande enregistrée, par article, pour cet entrepôt.
+
+	Lu en base (état avant la modification en cours) : c'est la part déjà acquise par la commande.
+	Un autre article ou un autre entrepôt n'a rien d'acquis : c'est un nouvel engagement.
+	"""
+	codes = sorted({code for code in item_codes if code})
+	if not order or not warehouse or not codes or not _has_reservation_field():
+		return {}
+	rows = frappe.db.sql(
+		f"""
+		select soi.name, soi.item_code, soi.`{RESERVED_FIELD}` as reserved
+		from `tabSales Order Item` soi
+		inner join `tabSales Order` so on so.name = soi.parent
+		where so.name = %(order)s and so.docstatus < 2 and soi.item_code in %(codes)s
+			and ifnull(soi.`{RESERVED_FIELD}`, 0) > 0
+			and ifnull(nullif(soi.warehouse, ''), so.set_warehouse) = %(warehouse)s
+		""",
+		{"order": order, "codes": codes, "warehouse": warehouse},
+		as_dict=True,
+	)
+	consumed = consumed_qty_by_so_item(row.name for row in rows)
+	totals: dict[str, float] = defaultdict(float)
+	for row in rows:
+		totals[row.item_code] += max(0.0, flt(row.reserved) - consumed.get(row.name, 0.0))
+	return dict(totals)
+
+
+def _lock_stock(item_codes, warehouse) -> None:
+	"""Verrouille les lignes Bin des articles (ordre stable) jusqu'à la fin de la transaction.
+
+	Deux réservations simultanées sur les mêmes articles et le même entrepôt sont ainsi traitées
+	l'une après l'autre : la seconde relit le disponible après la validation de la première.
+	"""
+	codes = sorted({code for code in item_codes if code})
+	if not codes or not warehouse or getattr(frappe.local, "db", None) is None:
+		return
+	frappe.db.sql(
+		"""
+		select name from `tabBin`
+		where warehouse = %(warehouse)s and item_code in %(codes)s
+		order by item_code
+		for update
+		""",
+		{"warehouse": warehouse, "codes": codes},
+	)
+
+
+def allocate_reservations(lines, warehouse, exclude_order=None, consumed=None, previous=None) -> list[float]:
 	"""Réservation à poser sur chaque ligne (unité de stock).
 
 	`lines` : dicts avec `item_code`, `qty` (unité de stock), `reserved_qty` (None = automatique) et
 	optionnellement `so_detail` (ligne existante, pour tenir compte de ce qui est déjà sorti).
-	`reserved_qty` compte aussi la part déjà sortie du dépôt. Une réservation automatique prend toute
-	la quantité restante dans la limite du disponible ; une réservation saisie au-delà du disponible
-	est refusée.
+	`reserved_qty` compte aussi la part déjà sortie du dépôt.
+
+	`previous` : réservation ouverte déjà acquise par la commande, par article (par défaut relue en
+	base pour `exclude_order`). Elle est conservée sans contrôle, dans la limite de la quantité ;
+	seul ce qui la dépasse est pris sur le disponible (vendable − réservations des autres commandes).
+	Une réservation automatique prend donc toute la quantité restante dans la limite de l'acquis et
+	du disponible, sans jamais réduire l'acquis ; une réservation saisie au-delà est refusée.
 	"""
 	consumed = consumed or {}
-	available = available_stock([line["item_code"] for line in lines], warehouse, exclude_order)
-	remaining = dict(available)
+	codes = [line["item_code"] for line in lines]
+	_lock_stock(codes, warehouse)
+	if previous is None:
+		previous = order_open_reservations(exclude_order, warehouse, codes) if exclude_order else {}
+	available = available_stock(codes, warehouse, exclude_order)
+	held = {code: max(flt(qty), 0.0) for code, qty in previous.items()}
+	# Disponible au-delà de ce que la commande détient déjà (peut être négatif après péremption).
+	free = {code: flt(available.get(code)) - held.get(code, 0.0) for code in set(available) | set(held)}
 	result = []
 	for line in lines:
 		code = line["item_code"]
 		already_out = consumed.get(line.get("so_detail"), 0.0)
 		qty = max(0.0, flt(line["qty"]) - already_out)
 		requested = line.get("reserved_qty")
-		free = max(0.0, remaining.get(code, 0.0))
 		if requested is None:
-			reserve = min(qty, free)
+			target = qty
 		else:
-			reserve = max(0.0, flt(requested) - already_out)
-			if reserve > qty + 1e-9:
+			target = max(0.0, flt(requested) - already_out)
+			if target > qty + 1e-9:
 				frappe.throw(
-					_("{0} : la réservation ({1}) dépasse la quantité commandée ({2}).").format(code, flt(requested), flt(line["qty"]))
+					_("{0} : la réservation ({1}) dépasse la quantité commandée ({2}).").format(
+						code, flt(requested), flt(line["qty"])
+					)
 				)
-			if reserve > free + 1e-9:
-				frappe.throw(_("{0} : seulement {1} disponible(s) à réserver.").format(code, _qty(free)))
-		remaining[code] = remaining.get(code, 0.0) - reserve
+		keep = min(target, held.get(code, 0.0))
+		held[code] = held.get(code, 0.0) - keep
+		extra = target - keep
+		room = max(0.0, free.get(code, 0.0))
+		if requested is None:
+			extra = min(extra, room)
+		elif extra > room + 1e-9:
+			frappe.throw(_("{0} : seulement {1} disponible(s) à réserver.").format(code, _qty(keep + room)))
+		free[code] = free.get(code, 0.0) - extra
 		# Valeur stockée = réservation ouverte + ce qui est déjà sorti (consommé) sur la ligne.
-		result.append(flt(reserve + already_out, 6))
+		result.append(flt(keep + extra + already_out, 6))
 	return result
 
 

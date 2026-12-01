@@ -97,6 +97,10 @@ export interface ItemUom {
 export interface ItemStockRow {
   warehouse: string;
   actual_qty: number;
+  /** Lots périmés de l'entrepôt (non vendables). */
+  expired_qty?: number;
+  /** Stock vendable : périmés exclus, 0 pour un entrepôt non commercialisable (véhicule, transit…). */
+  sellable_qty?: number;
   reserved_qty: number;
   ordered_qty: number;
   available_qty: number;

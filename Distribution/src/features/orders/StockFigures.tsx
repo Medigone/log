@@ -19,6 +19,9 @@ export function StockSummary({ stock, className }: { stock?: ItemStockOverview |
   return (
     <span className={cn("num", className)}>
       <span className={STOCK_TONE.actual}>Stock {formatQuantity(stock.actual_qty)}</span>
+      {stock.sellable_qty != null && stock.actual_qty - stock.sellable_qty > 0.0005 && (
+        <span className="text-red-700"> (dont {formatQuantity(stock.actual_qty - stock.sellable_qty)} non vendables)</span>
+      )}
       {" · "}
       <span className={STOCK_TONE.reserved}>Réservé {formatQuantity(stock.reserved_qty)}</span>
       {" · "}

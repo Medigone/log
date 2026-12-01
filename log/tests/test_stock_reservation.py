@@ -22,8 +22,8 @@ class TestOpenReservations(unittest.TestCase):
 		self.assertEqual(sr.open_reservations(["A", "B"], "W"), {"A": 2.0, "B": 2.0})
 
 	@patch("log.stock_reservation.open_reservations", return_value={"A": 30})
-	@patch("log.stock_reservation.actual_stock", return_value={"A": 50, "B": 7})
-	def test_available_is_stock_minus_reservations(self, _actual, open_reservations):
+	@patch("log.stock_reservation.sellable_stock", return_value={"A": 50, "B": 7})
+	def test_available_is_sellable_stock_minus_reservations(self, _sellable, open_reservations):
 		self.assertEqual(sr.available_stock(["A", "B"], "W", exclude_order="SO-9"), {"A": 20, "B": 7})
 		open_reservations.assert_called_once_with(["A", "B"], "W", "SO-9")
 

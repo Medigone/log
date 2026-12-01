@@ -16,6 +16,8 @@
   "depot_principal_html",
   "section_stock_retour",
   "entrepot_retour_livraison",
+  "section_stock_vendable",
+  "entrepots_non_vendables",
   "section_lots_peremption",
   "seuil_dlc_proche_jours",
   "section_heritage",
@@ -98,6 +100,18 @@
    "fieldtype": "Link",
    "label": "Entrepôt retour livraison",
    "options": "Warehouse"
+  },
+  {
+   "description": "Entrepôts dont le stock n'est ni proposé à la vente ni réservable (quarantaine, marchandise endommagée, retours à contrôler). Les entrepôts véhicules et de transit sont toujours exclus, et les lots périmés aussi. Le stock physique et sa valorisation ne changent pas.",
+   "fieldname": "section_stock_vendable",
+   "fieldtype": "Section Break",
+   "label": "Stock vendable"
+  },
+  {
+   "fieldname": "entrepots_non_vendables",
+   "fieldtype": "Table",
+   "label": "Entrepôts non commercialisables",
+   "options": "Entrepot Non Vendable"
   },
   {
    "fieldname": "section_lots_peremption",
