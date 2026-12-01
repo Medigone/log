@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import frappe
 
+from log import stock_reservation
 from log.api.distribution import MANAGER_ROLES
 from log.item_analytics_ops import _by_item, _period, get_item_analytics
 from log.services import analytics_decisions as decisions
@@ -171,7 +172,10 @@ class TestAlerts(unittest.TestCase):
 
 	def test_low_cover_and_overstock(self):
 		fast = _metrics(
-			{"qty": 300, "revenue": 3000, "known_cost": 2000}, {"qty": 20, "value": 100}, last_sale=TODAY
+			{"qty": 300, "revenue": 3000, "known_cost": 2000},
+			{"qty": 20, "value": 100},
+			last_sale=TODAY,
+			position=_pos(20),
 		)
 		self.assertEqual(self.codes(fast), ["low_cover"])
 		slow = _metrics(
@@ -676,7 +680,7 @@ def _sales_row(item_code, customer, **values):
 class TestItemAnalyticsEndpoint(unittest.TestCase):
 	@property
 	def positions(self):
-		return {"A": stock_position.position(20, 0, 0, 0, 0)}
+		return {"A": _pos(20)}
 
 	def _call(self, customer=None):
 		sales = [
@@ -783,17 +787,92 @@ class TestAnalyticsSettings(unittest.TestCase):
 		self.assertNotIn("seuil_dlc_proche_jours", analytics_settings.FIELDS)
 
 
+def _commit(name, ordered, reserved=0, *, out=0, delivery=None, order="SO-1", item="A", warehouse="Dépôt"):
+	"""Ligne d'engagement telle que `open_commitment_lines` la renvoie (quantités brutes, puis sorties)."""
+	row = {
+		"name": name,
+		"parent": order,
+		"item_code": item,
+		"warehouse": warehouse,
+		"qty": ordered,
+		"reserved": reserved,
+		"delivery_date": delivery,
+	}
+	return stock_reservation.line_commitments([row], {name: out})[0]
+
+
+def _pos(physical, vehicles=0, lines=(), expired=0):
+	return {
+		**stock_position.position(physical, vehicles, list(lines), expired),
+		"commitment_lines": list(lines),
+	}
+
+
 class TestStockPosition(unittest.TestCase):
 	def test_available_definitions(self):
-		# 100 au total dont 20 en véhicule, 5 périmés au dépôt, 30 réservés, 50 en commande.
-		position = stock_position.position(100, 20, 30, 50, 5)
+		# 100 au total dont 20 en véhicule, 5 périmés au dépôt ; une ligne réservée 30/30, une ligne 20 non réservée.
+		position = stock_position.position(100, 20, [_commit("L1", 30, 30), _commit("L2", 20)], 5)
 		self.assertEqual(position["depot_qty"], 80)
+		self.assertEqual(position["sellable_qty"], 75)
+		self.assertEqual(position["reserved_qty"], 30)
+		self.assertEqual(position["open_order_qty"], 50)
 		self.assertEqual(position["available_qty"], 45)
-		# Les réservations font partie des commandes : max(50, 30), jamais 50 + 30.
+		# Engagements ligne par ligne : 30 + 20, la réservation n'est pas retranchée une seconde fois.
 		self.assertEqual(position["net_available_qty"], 25)
 
-	def test_reservations_above_orders_are_not_lost(self):
-		self.assertEqual(stock_position.position(10, 0, 8, 3, 0)["net_available_qty"], 2)
+	def test_line_level_commitments_do_not_compensate_between_orders(self):
+		# Ligne 1 : réservation (8) au-delà du commandé (3), incohérente ; ligne 2 : 5 commandés sans réservation.
+		# max(Σ commandes, Σ réservations) = max(8, 8) = 8 masquerait la commande 2 ; par ligne : 8 + 5 = 13.
+		lines = [_commit("L1", 3, 8, order="SO-1"), _commit("L2", 5, order="SO-2")]
+		self.assertEqual(stock_position.position(10, 0, lines, 0)["net_available_qty"], -3)
+
+	def test_line_commitment_deducts_what_left_the_depot(self):
+		# 10 commandés, 4 sortis, réservation stockée 8 (4 sortis + 4 ouverts) : reste 6, réservé 4.
+		line = _commit("L1", 10, 8, out=4)
+		self.assertEqual((line["ordered"], line["reserved"], line["committed"]), (6, 4, 6))
+		self.assertEqual(
+			stock_reservation.line_commitments(
+				[{"name": "L2", "item_code": "A", "qty": 5, "reserved": 5, "delivery_date": None}], {"L2": 5}
+			),
+			[],
+		)
+
+	def test_commitments_are_scoped_to_the_company_and_its_depots(self):
+		db = MagicMock()
+		db.has_column.return_value = True
+		db.sql.return_value = [
+			frappe._dict(
+				name="L1",
+				parent="SO-1",
+				item_code="A",
+				warehouse="Dépôt CO1",
+				qty=5,
+				reserved=5,
+				delivery_date=None,
+			),
+			frappe._dict(
+				name="L2",
+				parent="SO-2",
+				item_code="A",
+				warehouse="Dépôt CO2",
+				qty=7,
+				reserved=0,
+				delivery_date=None,
+			),
+			frappe._dict(
+				name="L3", parent="SO-3", item_code="A", warehouse=None, qty=2, reserved=0, delivery_date=None
+			),
+		]
+		with (
+			patch.object(frappe.local, "db", db, create=True),
+			patch.object(stock_reservation, "consumed_qty_by_so_item", return_value={}),
+		):
+			lines = stock_reservation.open_commitment_lines("CO1", {"Dépôt CO1"}, ["A"])
+		query, values = db.sql.call_args.args
+		self.assertIn("so.company = %(company)s", query)
+		self.assertEqual(values["company"], "CO1")
+		self.assertEqual(values["closed"], stock_reservation.CLOSED_ORDER_STATUSES)
+		self.assertEqual([line["name"] for line in lines], ["L1", "L3"])
 
 	def test_positions_split_vehicles_and_expired_depot_batches(self):
 		bins = [
@@ -816,18 +895,19 @@ class TestStockPosition(unittest.TestCase):
 				stock_position, "company_warehouses", return_value=(["Dépôt", "Camion 1"], {"Dépôt"})
 			),
 			patch.object(stock_position, "_bins", return_value=bins),
-			patch.object(stock_position, "open_reservations", return_value={"A": 6}),
 			patch.object(
-				stock_position, "_open_ordered", return_value={("A", "Dépôt"): 8, ("A", "Camion 1"): 3}
-			),
+				stock_position, "open_commitment_lines", return_value=[_commit("S1", 8, 6)]
+			) as read_commitments,
 		):
 			result = stock_position.stock_positions("CO", ["A"], TODAY, batches=batches)["A"]
+		read_commitments.assert_called_once_with("CO", {"Dépôt"}, ["A"])
 		self.assertEqual(result["physical_qty"], 60)
 		self.assertEqual(result["vehicle_qty"], 10)
 		self.assertEqual(result["expired_qty"], 4)
 		self.assertEqual(result["open_order_qty"], 8)
 		self.assertEqual(result["available_qty"], 50 - 4 - 6)
 		self.assertEqual(result["net_available_qty"], 50 - 4 - 8)
+		self.assertEqual(len(result["commitment_lines"]), 1)
 
 	def test_batch_balances_are_scoped_to_the_company_and_merge_sources(self):
 		db = MagicMock()
@@ -847,7 +927,65 @@ class TestStockPosition(unittest.TestCase):
 		for call in db.sql.call_args_list:
 			self.assertIn("sle.company = %(company)s", call.args[0])
 			self.assertIn("is_cancelled = 0", call.args[0])
+			# Les soldes négatifs d'une source ne sont pas éliminés avant la fusion.
+			self.assertNotIn("having", call.args[0].lower())
+		self.assertIn("coalesce(sle.serial_and_batch_bundle, '') = ''", db.sql.call_args_list[1].args[0])
 		self.assertEqual({(r["batch_no"], r["qty"]) for r in rows}, {("L1", 7), ("L0", 1)})
+
+	def test_signed_movements_of_both_sources_are_merged_before_filtering(self):
+		# Réception historique +100 (ancien champ batch_no), sortie -70 par bundle : solde 30, pas 100.
+		rows = [
+			{
+				"item_code": "A",
+				"batch_no": "L1",
+				"warehouse": "Dépôt",
+				"qty": -70,
+				"expiry_date": "2027-01-01",
+			},
+			{
+				"item_code": "A",
+				"batch_no": "L1",
+				"warehouse": "Dépôt",
+				"qty": 100,
+				"expiry_date": "2027-01-01",
+			},
+			# Lot entièrement sorti par bundle après une entrée historique : absent.
+			{
+				"item_code": "A",
+				"batch_no": "L2",
+				"warehouse": "Dépôt",
+				"qty": 40,
+				"expiry_date": "2027-01-01",
+			},
+			{
+				"item_code": "A",
+				"batch_no": "L2",
+				"warehouse": "Dépôt",
+				"qty": -40,
+				"expiry_date": "2027-01-01",
+			},
+			# Même lot dans deux entrepôts : soldes séparés.
+			{
+				"item_code": "A",
+				"batch_no": "L1",
+				"warehouse": "Camion",
+				"qty": 5,
+				"expiry_date": "2027-01-01",
+			},
+		]
+		merged = stock_position.merge_batch_movements(rows)
+		self.assertEqual(
+			sorted((r["batch_no"], r["warehouse"], r["qty"]) for r in merged),
+			[("L1", "Camion", 5), ("L1", "Dépôt", 30)],
+		)
+
+	def test_preselection_ignores_global_batch_qty_and_disabled_flag(self):
+		with patch.object(stock_position.frappe, "get_all", return_value=["A"]) as get_all:
+			result = stock_position.items_with_expiring_batches("2027-01-01", ["A", "B"])
+		filters = get_all.call_args.kwargs["filters"]
+		self.assertEqual(set(filters), {"expiry_date", "item"})
+		self.assertEqual(result, {"A"})
+		self.assertEqual(stock_position.items_with_expiring_batches("2027-01-01", []), set())
 
 
 def _lot(batch, qty, expiry):
@@ -885,11 +1023,54 @@ class TestFefoExpiryRisk(unittest.TestCase):
 		risk = decisions.fefo_expiry_risk(lots, daily_qty=1, today=TODAY, unit_cost=1)
 		self.assertEqual([b["at_risk_qty"] for b in risk["batches"]], [20, 10])
 
-	def test_reserved_quantities_leave_first(self):
+	def test_open_orders_are_not_added_to_the_forecast_twice(self):
+		# 20 commandés pour demain, prévision 0,5/j : demande cumulée = max(20, 0,5 x t) ; à J+30, 20 (pas 35).
 		risk = decisions.fefo_expiry_risk(
-			[_lot("L1", 30, "2026-11-04")], daily_qty=0.5, today=TODAY, committed_qty=20, unit_cost=1
+			[_lot("L1", 30, "2026-11-04")],
+			daily_qty=0.5,
+			today=TODAY,
+			commitments=[_commit("S1", 20)],
+			unit_cost=1,
 		)
-		self.assertEqual(risk["at_risk_qty"], 0)
+		self.assertEqual(risk["at_risk_qty"], 10)
+
+	def test_reservation_delivered_after_expiry_does_not_save_the_batch(self):
+		# Lot de 100 expirant dans 5 j, commande réservée de 100 livrée dans 15 j : le lot reste à risque.
+		risk = decisions.fefo_expiry_risk(
+			[_lot("L1", 100, "2026-10-10"), _lot("L2", 100, "2027-01-01")],
+			daily_qty=0,
+			today=TODAY,
+			commitments=[_commit("S1", 100, 100, delivery="2026-10-20")],
+			unit_cost=1,
+		)
+		by_batch = {b["batch_no"]: b for b in risk["batches"]}
+		self.assertEqual(by_batch["L1"]["at_risk_qty"], 100)
+		self.assertEqual(by_batch["L2"]["at_risk_qty"], 0)
+
+	def test_batch_assigned_by_pick_list_is_the_one_consumed(self):
+		lots = [_lot("L1", 10, "2026-10-10"), _lot("L2", 10, "2026-12-01")]
+		line = _commit("S1", 10, 10, delivery="2026-10-07")
+		free = decisions.fefo_expiry_risk(lots, daily_qty=0, today=TODAY, commitments=[line], unit_cost=1)
+		self.assertEqual({b["batch_no"]: b["at_risk_qty"] for b in free["batches"]}, {"L1": 0, "L2": 10})
+		assigned = decisions.fefo_expiry_risk(
+			lots,
+			daily_qty=0,
+			today=TODAY,
+			commitments=[line],
+			assignments={"S1": [{"batch_no": "L2", "warehouse": "Dépôt", "qty": 10}]},
+			unit_cost=1,
+		)
+		self.assertEqual({b["batch_no"]: b["at_risk_qty"] for b in assigned["batches"]}, {"L1": 10, "L2": 0})
+
+	def test_not_evaluated_batches_are_not_shown_as_sellable(self):
+		risk = decisions.fefo_expiry_risk(
+			[_lot("L2", 50, "2028-01-01")], daily_qty=1, today=TODAY, unit_cost=1, horizon_days=180
+		)
+		lot = risk["batches"][0]
+		self.assertIsNone(lot["sellable_qty"])
+		self.assertIsNone(lot["at_risk_qty"])
+		self.assertEqual(lot["not_evaluated_qty"], 50)
+		self.assertEqual((risk["sellable_qty"], risk["not_evaluated_qty"], risk["at_risk_qty"]), (0, 50, 0))
 
 	def test_expired_batches_are_separate_from_future_risk(self):
 		lots = [_lot("OLD", 8, "2026-10-01"), _lot("L1", 30, "2026-11-04")]
@@ -919,44 +1100,80 @@ class TestFefoExpiryRisk(unittest.TestCase):
 class TestStockoutRisk(unittest.TestCase):
 	def risk(self, **kwargs):
 		values = {
-			"net_available": 10,
-			"daily_qty": 2,
-			"daily_margin": 100,
+			"sellable": 100,
+			"daily_qty": 50,
+			"commitments": [],
+			"purchase_orders": [],
+			"today": TODAY,
 			"lead_time_days": 7,
-			"incoming_qty": 0,
 			"low_cover_days": 7,
+			"unit_margin": 10,
 		}
 		return decisions.stockout_risk(**{**values, **kwargs})
 
-	def test_imminent_stockout_values_only_the_probable_shortage(self):
-		risk = self.risk()
-		self.assertEqual(risk["cover_days"], 5)
-		self.assertEqual(risk["shortage_days"], 2)
-		# 2 jours de rupture x 100 DA/j : pas la marge mensuelle.
-		self.assertEqual(risk["margin_at_risk"], 200)
+	def test_temporary_stockout_before_a_receipt(self):
+		# 100 en stock, 50/j, 500 attendus à J+7 (12/10), délai 7 j.
+		risk = self.risk(
+			purchase_orders=[{"qty": 500, "expected_date": "2026-10-12", "sellable_warehouse": True}]
+		)
+		prudent = risk["prudent"]
+		self.assertEqual(prudent["depletion_date"], "2026-10-07")
+		self.assertEqual(prudent["first_shortage_date"], "2026-10-08")
+		self.assertEqual(prudent["stockout_days"], 5)
+		self.assertEqual(prudent["unmet_qty"], 250)
+		self.assertEqual(prudent["margin_at_risk"], 2500)
+		self.assertEqual(prudent["recovery_date"], "2026-10-13")
+		self.assertEqual(risk["supply"]["dated"], 500)
 
-	def test_incoming_purchase_order_covers_the_lead_time(self):
-		risk = self.risk(net_available=20, incoming_qty=10, lead_time_days=10)
-		self.assertIsNone(risk)
+	def test_late_and_undated_receipts_only_count_in_the_optimistic_scenario(self):
+		risk = self.risk(
+			purchase_orders=[
+				{"qty": 300, "expected_date": "2026-10-01", "sellable_warehouse": True},
+				{"qty": 200, "expected_date": None, "sellable_warehouse": True},
+			]
+		)
+		self.assertEqual(risk["prudent"]["unmet_qty"], 250)
+		self.assertEqual(risk["optimistic"]["unmet_qty"], 0)
+		self.assertEqual((risk["supply"]["late"], risk["supply"]["undated"]), (300, 200))
 
-	def test_long_lead_time_triggers_a_reorder_alert(self):
-		risk = self.risk(net_available=40, lead_time_days=30)
-		self.assertEqual(risk["cover_days"], 20)
-		self.assertEqual(risk["shortage_days"], 10)
+	def test_receipts_outside_the_horizon_or_the_sales_depots_do_not_count(self):
+		risk = self.risk(
+			purchase_orders=[
+				{"qty": 400, "expected_date": "2026-12-01", "sellable_warehouse": True},
+				{"qty": 400, "expected_date": "2026-10-06", "sellable_warehouse": False},
+			]
+		)
+		self.assertEqual(risk["prudent"]["unmet_qty"], 250)
+		self.assertEqual((risk["supply"]["beyond_horizon"], risk["supply"]["other_warehouse"]), (400, 400))
 
-	def test_no_sales_no_stockout(self):
+	def test_existing_deficit_is_a_shortage_from_tomorrow(self):
+		# 150 déjà commandés sans date, 100 vendables, aucune autre demande : 50 non servis dès J+1.
+		risk = self.risk(daily_qty=0, commitments=[_commit("S1", 150)])
+		self.assertEqual(risk["prudent"]["first_shortage_in_days"], 1)
+		self.assertEqual(risk["prudent"]["depletion_date"], TODAY)
+		self.assertEqual(risk["prudent"]["unmet_qty"], 50)
+		self.assertIsNone(risk["prudent"]["recovery_date"])
+
+	def test_open_orders_are_part_of_the_forecast(self):
+		# 10/j prévus, 30 commandés pour demain : demande sur 7 j = 70, pas 100.
+		risk = self.risk(daily_qty=10, commitments=[_commit("S1", 30)])
+		self.assertEqual(risk["demand_qty"], 70)
+		self.assertEqual(risk["prudent"]["unmet_qty"], 0)
+
+	def test_no_demand_no_simulation(self):
 		self.assertIsNone(self.risk(daily_qty=0))
 
 	def test_negative_margin_is_not_a_margin_at_risk(self):
-		self.assertEqual(self.risk(daily_margin=-50)["margin_at_risk"], 0)
+		self.assertEqual(self.risk(unit_margin=-5)["prudent"]["margin_at_risk"], 0)
 
-	def test_incoming_within_lead_time(self):
-		orders = [
-			{"qty": 5, "expected_date": "2026-10-08"},
-			{"qty": 7, "expected_date": "2026-12-01"},
-			{"qty": 3, "expected_date": None},
-		]
-		self.assertEqual(decisions.incoming_within(orders, TODAY, 7), 8)
+	def test_demand_timeline_due_dates(self):
+		timeline = decisions.demand_timeline(
+			daily_qty=0,
+			commitments=[_commit("S1", 4, delivery="2026-10-08"), _commit("S2", 2)],
+			today=TODAY,
+			days=4,
+		)
+		self.assertEqual(timeline, [2, 0, 4, 0])
 
 
 def _row_with_situation(**overrides):
@@ -964,7 +1181,7 @@ def _row_with_situation(**overrides):
 		overrides.pop("sales", None),
 		overrides.pop("stock", {"qty": 100, "value": 10000}),
 		last_sale=overrides.pop("last_sale", "2026-05-01"),
-		position=overrides.pop("position", stock_position.position(100, 0, 0, 0, 0)),
+		position=overrides.pop("position", _pos(100)),
 		batches=overrides.pop("batches", None),
 		purchase_orders=overrides.pop("purchase_orders", None),
 		**overrides,
@@ -1010,30 +1227,38 @@ class TestImpactCategories(unittest.TestCase):
 			alerts["overstock"]["impact_amount"], round(6000 - alerts["expiry"]["impact_amount"], 2), places=2
 		)
 
-	def test_stockout_uses_net_available_and_purchase_orders(self):
+	def test_stockout_alert_follows_the_prudent_simulation(self):
+		# 2 ventes/j, 10 vendables, délai par défaut 7 j : épuisé à J+5, 4 u. non servies, marge 50 DA/u.
 		sales = {"qty": 60, "revenue": 9000, "known_cost": 6000, "lines": 5, "gross_revenue": 9000}
 		row = _row_with_situation(
-			sales=sales,
-			stock={"qty": 30, "value": 3000},
-			last_sale=TODAY,
-			position=stock_position.position(30, 0, 10, 20, 0),
+			sales=sales, stock={"qty": 10, "value": 1000}, last_sale=TODAY, position=_pos(10)
 		)
 		alert = next(a for a in ia.item_alerts(row, days=30) if a["code"] == "low_cover")
-		# Disponible net 10, 2/j : 5 j de couverture ; délai par défaut 7 j -> 2 j x 100 DA de marge/j.
 		self.assertEqual(alert["value"], 5)
+		self.assertEqual(alert["horizon_days"], 6)
 		self.assertEqual(alert["impact_amount"], 200)
 		self.assertEqual(alert["impact_category"], "future_margin")
 		self.assertEqual(alert["severity"], "urgent")
 		self.assertEqual(alert["confidence"], "medium")
+		self.assertIn("scénario prudent", alert["calculation_basis"])
 		covered = _row_with_situation(
 			sales=sales,
-			stock={"qty": 30, "value": 3000},
+			stock={"qty": 10, "value": 1000},
 			last_sale=TODAY,
-			position=stock_position.position(30, 0, 10, 20, 0),
-			purchase_orders=[{"qty": 50, "expected_date": "2026-10-07"}],
+			position=_pos(10),
+			purchase_orders=[{"qty": 50, "expected_date": "2026-10-07", "sellable_warehouse": True}],
 		)
-		alert = next(a for a in ia.item_alerts(covered, days=30) if a["code"] == "low_cover")
-		self.assertEqual(alert["impact_amount"], 0)
+		self.assertNotIn("low_cover", [a["code"] for a in ia.item_alerts(covered, days=30)])
+		late = _row_with_situation(
+			sales=sales,
+			stock={"qty": 10, "value": 1000},
+			last_sale=TODAY,
+			position=_pos(10),
+			purchase_orders=[{"qty": 50, "expected_date": "2026-09-20", "sellable_warehouse": True}],
+		)
+		alert = next(a for a in ia.item_alerts(late, days=30) if a["code"] == "low_cover")
+		self.assertEqual(alert["impact_amount"], 200)
+		self.assertIn("optimiste : 0", alert["calculation_basis"])
 
 	def test_impact_summary_keeps_categories_apart(self):
 		rows = [
@@ -1052,14 +1277,12 @@ class TestImpactCategories(unittest.TestCase):
 
 class TestPriorities(unittest.TestCase):
 	def test_urgent_risk_ranks_before_larger_tied_capital(self):
-		big_dormant = _row_with_situation(
-			stock={"qty": 1000, "value": 900000}, position=stock_position.position(1000, 0, 0, 0, 0)
-		)
+		big_dormant = _row_with_situation(stock={"qty": 1000, "value": 900000}, position=_pos(1000))
 		expired = _row_with_situation(
 			stock={"qty": 10, "value": 500},
 			last_sale=TODAY,
 			sales={"qty": 30, "revenue": 900, "known_cost": 600, "lines": 1, "gross_revenue": 900},
-			position=stock_position.position(10, 0, 0, 0, 0),
+			position=_pos(10),
 			batches=[_lot("OLD", 5, "2026-09-01")],
 		)
 		rows = [big_dormant, expired]
@@ -1068,6 +1291,8 @@ class TestPriorities(unittest.TestCase):
 		self.assertIs(ranked[0], expired)
 		self.assertEqual(expired["priority"]["tier"], "urgent")
 		self.assertIn("lots périmés", expired["priority"]["reason"])
+		self.assertIn("capital menacé", expired["priority"]["reason"])
+		self.assertEqual(expired["priority"]["category"], "capital_at_risk")
 		self.assertEqual(big_dormant["priority"]["tier"], "planned")
 		# L'impact de l'article est celui de l'alerte prioritaire, pas une somme.
 		self.assertEqual(expired["impact"], expired["priority"]["amount"])
@@ -1096,7 +1321,8 @@ class TestPilotageExpiryScope(unittest.TestCase):
 		]
 		with (
 			patch.object(pilotage_ops, "_default_company", return_value="CO"),
-			patch.object(stock_position, "items_with_expiring_batches", return_value={"A"}),
+			patch.object(stock_position, "items_in_stock", return_value={"A", "B"}),
+			patch.object(stock_position, "items_with_expiring_batches", return_value={"A"}) as preselect,
 			patch.object(stock_position, "batch_balances", return_value=balances) as read,
 			patch.object(
 				pilotage_ops.frappe,
@@ -1106,6 +1332,7 @@ class TestPilotageExpiryScope(unittest.TestCase):
 		):
 			result = pilotage_ops._expiry(TODAY)
 		read.assert_called_once_with("CO", {"A"})
+		self.assertEqual(preselect.call_args.args[1], {"A", "B"})
 		self.assertEqual(result["buckets"]["d30"], 40)
 		self.assertEqual(sum(result["buckets"].values()), 40)
 
@@ -1136,3 +1363,23 @@ class TestBenchmark(unittest.TestCase):
 		self.assertGreater(report[0]["json_bytes"], 0)
 		db.rollback.assert_called_once()
 		db.commit.assert_not_called()
+
+
+class TestSingleRiskPerItem(unittest.TestCase):
+	def test_one_amount_per_category_and_item(self):
+		# Article dormant avec un lot périmé et un lot à risque : chaque DA de stock n'est compté qu'une fois.
+		row = _row_with_situation(
+			batches=[
+				_lot("OLD", 10, "2026-09-01"),
+				_lot("L1", 20, "2026-10-25"),
+				_lot("L2", 70, "2027-06-01"),
+			]
+		)
+		ia.finalize_items([row], days=30)
+		self.assertEqual(row["impacts"]["capital_at_risk"], 3000)
+		self.assertEqual(row["impacts"]["tied_capital"], 7000)
+		self.assertEqual(sum(row["impacts"].values()), 10000)
+		codes = [alert["code"] for alert in row["alerts"]]
+		self.assertEqual(sorted(codes), ["dormant", "expired", "expiry"])
+		self.assertEqual(row["impact"], row["priority"]["amount"])
+		self.assertEqual(row["priority"]["code"], "expired")

@@ -271,40 +271,81 @@ EMPTY_SITUATION = {
 	"physical_qty": None,
 	"vehicle_qty": None,
 	"depot_qty": None,
+	"sellable_qty": None,
 	"reserved_qty": None,
 	"open_order_qty": None,
+	"committed_qty": None,
 	"available_qty": None,
 	"net_available_qty": None,
 	"expired_qty": 0.0,
 	"expired_value": 0.0,
 	"expiring_qty": 0.0,
 	"expiring_value": 0.0,
+	"expiry_sellable_qty": 0.0,
+	"expiry_not_evaluated_qty": 0.0,
 	"expiry_risk_days": None,
 	"next_expiry": None,
 	"expiry_batches": [],
 	"lead_time_days": None,
 	"lead_time_source": None,
 	"incoming_qty": 0.0,
-	"incoming_in_lead_qty": 0.0,
+	"supply": None,
+	"stockout": None,
 }
 
 
 def _current_situation(
-	item, position, batches, purchase_orders, *, today, daily_qty, unit, thresholds
+	item,
+	position,
+	batches,
+	purchase_orders,
+	*,
+	today,
+	daily_qty,
+	unit,
+	unit_margin,
+	thresholds,
+	assignments=None,
 ) -> dict:
-	"""Disponibilité, lots (FEFO) et réapprovisionnement : situation actuelle de l'article."""
+	"""Disponibilité, lots (FEFO), approvisionnements et rupture : situation actuelle de l'article.
+
+	Les engagements ligne par ligne (`position["commitment_lines"]`) alimentent la même chronologie de
+	demande pour la péremption et pour la rupture (`analytics_decisions.demand_timeline`).
+	"""
 	if position is None and not batches and not purchase_orders:
 		return dict(EMPTY_SITUATION)
 	position = position or {}
+	commitments = position.get("commitment_lines") or []
 	lead_item = cint(item.get("lead_time_days"))
 	lead = lead_item if lead_item > 0 else cint(thresholds.get("default_lead_time_days", 7))
 	risk = decisions.fefo_expiry_risk(
 		batches or [],
 		daily_qty=max(daily_qty, 0.0),
 		today=today,
-		committed_qty=flt(position.get("reserved_qty")),
+		commitments=commitments,
+		assignments=assignments,
 		unit_cost=unit,
 		horizon_days=EXPIRY_PROJECTION_DAYS,
+	)
+	low_cover = cint(thresholds.get("low_cover_days", DEFAULT_LOW_COVER_DAYS))
+	stockout = decisions.stockout_risk(
+		sellable=position.get("sellable_qty") or 0.0,
+		daily_qty=max(daily_qty, 0.0),
+		commitments=commitments,
+		purchase_orders=purchase_orders,
+		today=today,
+		lead_time_days=lead,
+		low_cover_days=low_cover,
+		unit_margin=unit_margin,
+	)
+	supply = (
+		stockout["supply"]
+		if stockout
+		else {
+			key: value
+			for key, value in decisions.classify_supply(purchase_orders, today, max(lead, low_cover)).items()
+			if key != "receipts"
+		}
 	)
 	return {
 		**EMPTY_SITUATION,
@@ -313,13 +354,16 @@ def _current_situation(
 		"expired_value": risk["expired_value"],
 		"expiring_qty": risk["at_risk_qty"],
 		"expiring_value": risk["at_risk_value"],
+		"expiry_sellable_qty": risk["sellable_qty"],
+		"expiry_not_evaluated_qty": risk["not_evaluated_qty"],
 		"expiry_risk_days": risk["risk_days"],
 		"next_expiry": risk["next_expiry"],
 		"expiry_batches": risk["batches"],
 		"lead_time_days": lead,
 		"lead_time_source": "item" if lead_item > 0 else "default",
 		"incoming_qty": _round(sum(flt(po["qty"]) for po in purchase_orders or []), 3),
-		"incoming_in_lead_qty": _round(decisions.incoming_within(purchase_orders, today, lead), 3),
+		"supply": supply,
+		"stockout": stockout,
 	}
 
 
@@ -340,6 +384,7 @@ def item_metrics(
 	batches: list | None = None,
 	purchase_orders: list | None = None,
 	thresholds: dict | None = None,
+	assignments: dict | None = None,
 ) -> dict:
 	"""Indicateurs d'un article sur la période (ventes nettes des retours, coût réel des BL).
 
@@ -348,8 +393,8 @@ def item_metrics(
 	les ventes ne concernent qu'un client : rotation, GMROI et couverture n'ont plus de sens.
 
 	Situation actuelle (hors filtre client) : `position` (`stock_position.position`), `batches` (lots
-	des dépôts, pour le risque FEFO) et `purchase_orders` (reste à recevoir) ; `thresholds` =
-	`analytics_settings.engine_thresholds`.
+	des dépôts, pour le risque FEFO), `purchase_orders` (reste à recevoir) et `assignments` (lots
+	affectés aux lignes de commande) ; `thresholds` = `analytics_settings.engine_thresholds`.
 	"""
 	sales, stock, previous = sales or {}, stock or {}, previous or {}
 	history, thresholds = stock_history or {}, thresholds or {}
@@ -384,7 +429,10 @@ def item_metrics(
 			today=today,
 			daily_qty=daily_qty,
 			unit=cost_now,
+			# Marge unitaire moyenne de la période, base de la marge menacée par une rupture.
+			unit_margin=margin / qty if qty > 0 else 0.0,
 			thresholds=thresholds,
+			assignments=assignments,
 		)
 	)
 	return {
@@ -500,21 +548,9 @@ def item_alerts(
 	if stock_alerts:
 		menaced = flt(row.get("expired_value")) + flt(row.get("expiring_value"))
 		last = row.get("days_since_last_sale")
-		daily_qty = qty / max(days, 1)
-		stockout = (
-			decisions.stockout_risk(
-				net_available=row.get("net_available_qty")
-				if row.get("net_available_qty") is not None
-				else stock_qty,
-				daily_qty=daily_qty,
-				daily_margin=margin / max(days, 1),
-				lead_time_days=row.get("lead_time_days") or 0,
-				incoming_qty=row.get("incoming_in_lead_qty"),
-				low_cover_days=low_cover_days,
-			)
-			if qty > 0
-			else None
-		)
+		simulation = row.get("stockout") or {}
+		prudent = simulation.get("prudent") or {}
+		stockout = prudent if flt(prudent.get("unmet_qty")) > 0 else None
 		if stock_qty > 0 and (last is None or last >= dormant_days):
 			add(
 				"dormant",
@@ -524,20 +560,24 @@ def item_alerts(
 				calculation="Valeur du stock actuel, hors lots déjà comptés en capital menacé",
 			)
 		elif stockout:
+			supply = simulation.get("supply") or {}
+			uncertain = flt(supply.get("late")) + flt(supply.get("undated"))
+			optimistic = simulation.get("optimistic") or {}
 			add(
 				"low_cover",
 				stockout["margin_at_risk"],
-				stockout["cover_days"],
+				stockout["first_shortage_in_days"] - 1,
 				basis="projected",
 				confidence="low"
 				if margin_trust == "low"
 				else "medium"
-				if row.get("lead_time_source") != "item" or margin_trust == "medium"
+				if row.get("lead_time_source") != "item" or margin_trust == "medium" or uncertain > 0
 				else "high",
-				horizon_days=int(stockout["cover_days"]),
+				horizon_days=stockout["first_shortage_in_days"],
 				calculation=(
-					f"{stockout['shortage_days']} j de rupture probables x marge journalière moyenne "
-					f"(couverture projetée {stockout['projected_cover_days']} j, délai {row.get('lead_time_days') or 0} j)"
+					f"Rupture prévue le {stockout['first_shortage_date']} pendant {stockout['stockout_days']} j, "
+					f"{stockout['unmet_qty']} u. non servies à leur date x marge unitaire moyenne "
+					f"(scénario prudent ; optimiste : {optimistic.get('unmet_qty', stockout['unmet_qty'])} u.)"
 				),
 			)
 		elif cover is not None and cover > overstock_days and stock_value > 0:

@@ -4,7 +4,13 @@ import { KpiTile } from "@/components/ui/kpi-tile";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { cn } from "@/lib/utils";
 import { apiErrorMessage } from "@/shared/api/distribution";
-import { useItemAnalyticsDetail, type ItemAnalyticsRow } from "@/shared/api/analytics";
+import {
+  useItemAnalyticsDetail,
+  type ItemAnalyticsRow,
+  type StockoutScenario,
+  type StockoutSimulation,
+  type SupplySummary,
+} from "@/shared/api/analytics";
 import { formatMoney, formatQuantity, formatShortDate } from "@/shared/format";
 import { CostStatusBadge } from "@/features/analytics/AnalyticsHints";
 import {
@@ -180,6 +186,7 @@ export function ItemAnalyticsDetail({
           <div className="grid gap-5 lg:grid-cols-2">
             <div className="flex flex-col gap-5">
               {!customerScope && row.physical_qty != null && <AvailabilityPanel row={row} uom={uom} asOf={asOf} />}
+              {!customerScope && row.stockout && <StockoutPanel simulation={row.stockout} uom={uom} />}
 
               <Panel title="Prix et marge">
                 <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1.5 text-sm">
@@ -300,8 +307,10 @@ function AvailabilityPanel({ row, uom, asOf }: { row: ItemAnalyticsRow; uom: str
         <Fact label="Stock physique (dépôts et véhicules)" value={qty(row.physical_qty)} />
         <Fact label="dont chargé en véhicules" value={qty(row.vehicle_qty)} />
         <Fact label="dont lots périmés au dépôt" value={qty(row.expired_qty)} />
+        <Fact label="Stock vendable (dépôts, hors périmés)" value={qty(row.sellable_qty)} />
         <Fact label="Réservé pour des commandes" value={qty(row.reserved_qty)} />
         <Fact label="Commandes clients en attente" value={qty(row.open_order_qty)} />
+        <Fact label="Engagements clients (par ligne)" value={qty(row.committed_qty)} />
         <Fact label="Disponible à la vente" value={qty(row.available_qty)} />
         <Fact label="Disponible net des commandes" value={qty(row.net_available_qty)} />
         <Fact label="Commandes fournisseurs à recevoir" value={qty(row.incoming_qty)} />
@@ -311,9 +320,54 @@ function AvailabilityPanel({ row, uom, asOf }: { row: ItemAnalyticsRow; uom: str
         />
       </dl>
       <p className="t-meta text-muted-foreground">
-        Disponible à la vente = dépôts, lots périmés exclus, moins les réservations. Disponible net = idem, moins toutes les
-        commandes en attente (réservées ou non). Le stock chargé en véhicule est déjà engagé en livraison.
+        Disponible à la vente = stock vendable moins les réservations. Disponible net = stock vendable moins les engagements,
+        calculés ligne par ligne (le plus grand du reste à livrer et de la réservation). Le stock chargé en véhicule est déjà
+        engagé en livraison.
       </p>
+    </Panel>
+  );
+}
+
+const SUPPLY_LABELS: Array<[keyof SupplySummary, string]> = [
+  ["dated", "Datées dans l’horizon"],
+  ["late", "En retard (incertaines)"],
+  ["undated", "Sans date (incertaines)"],
+  ["beyond_horizon", "Au-delà de l’horizon"],
+  ["other_warehouse", "Vers un entrepôt hors vente"],
+];
+
+/** Simulation jour par jour de la rupture : scénario prudent, scénario optimiste et approvisionnements. */
+function StockoutPanel({ simulation, uom }: { simulation: StockoutSimulation; uom: string }) {
+  const { prudent, optimistic } = simulation;
+  const qty = (value: number) => `${formatQuantity(value)} ${uom}`;
+  const scenario = (value: StockoutScenario) =>
+    value.unmet_qty > 0
+      ? `${formatShortDate(value.first_shortage_date ?? undefined)} · ${value.stockout_days} j · ${qty(value.unmet_qty)} non servies`
+      : "Pas de rupture prévue";
+  return (
+    <Panel title={`Risque de rupture · ${prudent.horizon_days} prochains jours`}>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1.5 text-sm">
+        <Fact label="Demande prévue (dont commandes)" value={`${qty(simulation.demand_qty)} (${qty(simulation.committed_qty)})`} />
+        <Fact label="Stock épuisé le" value={formatShortDate(prudent.depletion_date ?? undefined)} />
+        <Fact label="Scénario prudent" value={scenario(prudent)} />
+        <Fact label="Retour à la disponibilité" value={prudent.unmet_qty > 0 ? formatShortDate(prudent.recovery_date ?? undefined) : "—"} />
+        <Fact label="Marge menacée (prudent)" value={prudent.margin_at_risk > 0 ? `≈ ${formatMoney(prudent.margin_at_risk)}` : "—"} />
+        <Fact label="Scénario optimiste" value={scenario(optimistic)} />
+      </dl>
+      <div>
+        <p className="t-micro text-muted-foreground">Commandes fournisseurs</p>
+        <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-6 gap-y-1 text-sm">
+          {SUPPLY_LABELS.filter(([key]) => simulation.supply[key] > 0).map(([key, label]) => (
+            <Fact key={key} label={label} value={qty(simulation.supply[key])} />
+          ))}
+        </dl>
+      </div>
+      <ul className="list-disc pl-4 t-meta text-muted-foreground">
+        {simulation.assumptions.map((assumption) => (
+          <li key={assumption}>{assumption}</li>
+        ))}
+        <li>Scénario optimiste : réceptions en retard et sans date supposées arriver aujourd’hui.</li>
+      </ul>
     </Panel>
   );
 }
@@ -358,7 +412,7 @@ function BatchesPanel({
                   {expired
                     ? formatQuantity(batch.qty)
                     : projected
-                      ? projected.evaluated
+                      ? projected.evaluated && projected.at_risk_qty != null
                         ? `≈ ${formatQuantity(projected.at_risk_qty)}`
                         : "non évalué"
                       : "—"}
@@ -369,8 +423,10 @@ function BatchesPanel({
         </tbody>
       </table>
       <p className="t-meta text-muted-foreground">
-        À risque : quantité qui ne serait pas vendue avant la DLC au rythme moyen des ventes, en écoulant d’abord les lots les plus
-        courts et les réservations. Au-delà de 180 jours, le risque n’est pas évalué.
+        À risque : quantité qui ne serait pas vendue avant la DLC, jour par jour : les commandes sortent à leur date de livraison
+        (sur le lot affecté par la préparation s’il y en a un), le reste de la demande écoule les lots les plus courts d’abord.
+        Une commande livrée après la DLC ne sauve pas le lot. Au-delà de 180 jours, le lot n’est pas évalué (ni écoulable, ni à
+        risque).
       </p>
     </Panel>
   );

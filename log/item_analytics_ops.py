@@ -181,16 +181,24 @@ def _valuation_pending(company) -> bool:
 def _current_situation(company, codes, today) -> dict:
 	"""Position de stock, lots des dépôts et commandes fournisseurs ouvertes, en quelques requêtes."""
 	horizon = add_days(today, max(EXPIRY_PROJECTION_DAYS, expiry_threshold_days()))
-	batches = sp.batch_balances(company, sp.items_with_expiring_batches(horizon) & set(codes))
+	batches = sp.batch_balances(company, sp.items_with_expiring_batches(horizon, codes))
 	_leaves, depots = sp.company_warehouses(company)
 	depot_batches: dict[str, list] = defaultdict(list)
 	for row in batches:
 		if row["warehouse"] in depots:
 			depot_batches[row["item_code"]].append(row)
+	positions = sp.stock_positions(company, codes, today, batches=batches)
+	# Lots affectés par les listes de préparation, pour les seules lignes engagées d'articles à lots.
+	lines = [
+		line["name"]
+		for code in depot_batches
+		for line in (positions.get(code) or {}).get("commitment_lines") or []
+	]
 	return {
-		"positions": sp.stock_positions(company, codes, today, batches=batches),
+		"positions": positions,
 		"batches": depot_batches,
-		"purchase_orders": sp.open_purchase_orders(company, codes),
+		"purchase_orders": sp.open_purchase_orders(company, codes, depots),
+		"assignments": sp.batch_assignments(lines),
 	}
 
 
@@ -296,6 +304,7 @@ def _analysis(
 	positions = situation.get("positions") or {}
 	batches = situation.get("batches") or {}
 	orders = situation.get("purchase_orders") or {}
+	assignments = situation.get("assignments") or {}
 
 	rows = [
 		ia.item_metrics(
@@ -315,6 +324,7 @@ def _analysis(
 			position=positions.get(code) if with_history else None,
 			batches=batches.get(code),
 			purchase_orders=orders.get(code),
+			assignments=assignments,
 			thresholds=thresholds,
 		)
 		for code, item in items.items()

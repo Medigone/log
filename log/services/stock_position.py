@@ -1,27 +1,27 @@
 # Copyright (c) 2026, IntraPro and contributors
 # For license information, please see license.txt
 
-"""Position de stock d'une société : physique, véhicules, réservé, commandes, périmé, disponible, lots.
+"""Position de stock d'une société : physique, véhicules, engagements, périmé, disponible, lots.
 
 Lecture partagée par Analyses et Pilotage. Elle réutilise les définitions opérationnelles existantes
 sans les modifier :
 - dépôts = `receipt_ops._receiving_warehouses` (hors entrepôts véhicules et de transit) ;
-- réservations ouvertes et commandes en attente = `log.stock_reservation` (lignes de commande
-  brouillon ou validées non clôturées, diminuées de ce qui a quitté le dépôt) ;
+- engagements = `stock_reservation.open_commitment_lines` : lignes de commande brouillon ou validées
+  non clôturées de la société, sur ses dépôts, diminuées de ce qui a quitté le dépôt ;
 - quantités par lot = Stock Ledger (bundles de lots et ancien champ `batch_no`), comme
-  `get_available_batches` / `get_stock_ledgers_batches` d'ERPNext, filtrées par société.
+  `get_auto_batch_nos` d'ERPNext, filtrées par société.
 
 Définitions (unité de stock) :
 - physique = Bin de tous les entrepôts de la société (véhicules compris) ;
 - véhicules = Bin des entrepôts véhicules / transit : marchandise chargée, engagée en livraison ;
-- dépôt vendable = physique - véhicules - lots périmés des dépôts ;
-- disponible à la vente = dépôt vendable - réservations ouvertes (formule de la saisie de commande,
+- vendable = physique - véhicules - lots périmés des dépôts ;
+- disponible à la vente = vendable - réservations ouvertes (formule de la saisie de commande,
   `stock_reservation.available_stock`, appliquée à tous les dépôts ; contrairement à elle, les lots
   périmés sont exclus) ;
-- disponible net = dépôt vendable - max(commandes en attente, réservations) (même formule que
-  `stock_reservation.stock_overview`) : les réservations font partie des commandes, jamais
-  retranchées deux fois. La marchandise en préparation n'a pas quitté le dépôt et reste couverte
-  par sa réservation : elle n'est pas déduite une seconde fois.
+- disponible net = vendable - Σ engagements par ligne, où l'engagement d'une ligne vaut
+  max(reste à sortir, réservation ouverte). Calculé ligne par ligne, il ne compte jamais deux fois
+  une réservation et ne compense pas une commande par une autre. La marchandise en préparation n'a
+  pas quitté le dépôt et reste couverte par son engagement : elle n'est pas déduite une seconde fois.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ import frappe
 from frappe.utils import flt, getdate
 
 from log.receipt_ops import _receiving_warehouses
-from log.stock_reservation import _open_ordered, open_reservations
+from log.stock_reservation import open_commitment_lines
 
 OPEN_PO_CLOSED_STATUSES = ("Closed", "Completed", "On Hold", "Delivered")
 
@@ -61,11 +61,21 @@ def _bins(warehouses, item_codes=None) -> list:
 	)
 
 
-def batch_balances(company, item_codes) -> list[dict]:
-	"""Quantité par (lot, entrepôt) de la société, lots avec DLC, à partir du Stock Ledger.
+def items_in_stock(company) -> set[str]:
+	"""Articles ayant une quantité positive dans au moins un entrepôt de la société."""
+	leaves, _depots = company_warehouses(company)
+	return {row.item_code for row in _bins(leaves) if flt(row.actual_qty) > 0}
 
-	Deux sources, comme ERPNext : les bundles de lots (`Serial and Batch Entry`, quantités signées)
-	et l'ancien champ `Stock Ledger Entry.batch_no`. Une même écriture n'utilise que l'une des deux.
+
+def batch_balances(company, item_codes) -> list[dict]:
+	"""Quantité par (article, lot, entrepôt) de la société, lots avec DLC, à partir du Stock Ledger.
+
+	Deux sources, comme `get_auto_batch_nos` d'ERPNext v16 : les bundles de lots (`Serial and Batch
+	Entry`, quantités signées) et l'ancien champ `Stock Ledger Entry.batch_no`. Les mouvements signés
+	des deux sources sont additionnés, puis seuls les soldes positifs sont gardés : un lot reçu par
+	l'ancien mécanisme (+100) et sorti par bundle (-70) vaut 30. Une écriture portant un bundle n'est
+	jamais relue par l'ancien champ (pas de double comptage, règle plus stricte qu'ERPNext).
+	Les lots désactivés restent comptés : leur stock est physiquement présent.
 	"""
 	codes = sorted({code for code in item_codes if code})
 	if not codes:
@@ -80,7 +90,6 @@ def batch_balances(company, item_codes) -> list[dict]:
 		where sle.is_cancelled = 0 and sle.company = %(company)s and sle.item_code in %(items)s
 			and b.expiry_date is not null
 		group by sle.item_code, sbe.batch_no, sbe.warehouse, b.expiry_date
-		having sum(sbe.qty) > 0
 		""",
 		values,
 		as_dict=True,
@@ -93,52 +102,61 @@ def batch_balances(company, item_codes) -> list[dict]:
 		where sle.is_cancelled = 0 and sle.company = %(company)s and sle.item_code in %(items)s
 			and coalesce(sle.serial_and_batch_bundle, '') = '' and b.expiry_date is not null
 		group by sle.item_code, sle.batch_no, sle.warehouse, b.expiry_date
-		having sum(sle.actual_qty) > 0
 		""",
 		values,
 		as_dict=True,
 	)
+	return merge_batch_movements([*bundled, *legacy])
+
+
+def merge_batch_movements(rows) -> list[dict]:
+	"""Fusion des sommes signées par (article, lot, entrepôt) ; solde positif filtré après fusion."""
 	merged: dict[tuple, dict] = {}
-	for row in [*bundled, *legacy]:
-		key = (row.item_code, row.batch_no, row.warehouse)
+	for row in rows:
+		key = (row["item_code"], row["batch_no"], row["warehouse"])
 		entry = merged.setdefault(
 			key,
 			{
-				"item_code": row.item_code,
-				"batch_no": row.batch_no,
-				"warehouse": row.warehouse,
+				"item_code": row["item_code"],
+				"batch_no": row["batch_no"],
+				"warehouse": row["warehouse"],
 				"qty": 0.0,
-				"expiry_date": str(getdate(row.expiry_date)),
+				"expiry_date": str(getdate(row["expiry_date"])),
 			},
 		)
-		entry["qty"] += flt(row.qty)
-	return [row for row in merged.values() if row["qty"] > 0]
+		entry["qty"] += flt(row["qty"])
+	return [{**row, "qty": round(row["qty"], 6)} for row in merged.values() if round(row["qty"], 6) > 0]
 
 
-def items_with_expiring_batches(limit_date) -> set[str]:
-	"""Présélection : articles ayant un lot actif dont la DLC tombe avant `limit_date`.
+def items_with_expiring_batches(limit_date, item_codes=None) -> set[str]:
+	"""Présélection : articles ayant un lot dont la DLC tombe avant `limit_date`.
 
-	`Batch.batch_qty` est global (toutes sociétés) : il ne sert qu'à restreindre la lecture,
-	les quantités sont ensuite recalculées par société et par entrepôt (`batch_balances`).
+	Ne dépend ni de `Batch.batch_qty` (global toutes sociétés, et parfois faux sur des données
+	migrées) ni de `Batch.disabled` (un lot désactivé peut encore être en stock) : seule la DLC
+	compte. Les quantités réelles sont ensuite recalculées par `batch_balances`.
 	"""
-	return set(
-		frappe.get_all(
-			"Batch",
-			filters={"disabled": 0, "batch_qty": [">", 0], "expiry_date": ["<=", limit_date]},
-			pluck="item",
-			distinct=True,
-		)
-	)
+	filters = {"expiry_date": ["<=", limit_date]}
+	if item_codes is not None:
+		codes = sorted({code for code in item_codes if code})
+		if not codes:
+			return set()
+		filters["item"] = ["in", codes]
+	return set(frappe.get_all("Batch", filters=filters, pluck="item", distinct=True))
 
 
-def open_purchase_orders(company, item_codes) -> dict[str, list[dict]]:
-	"""Reste à recevoir des commandes fournisseurs validées (unité de stock), avec date attendue."""
+def open_purchase_orders(company, item_codes, depots=None) -> dict[str, list[dict]]:
+	"""Reste à recevoir des commandes fournisseurs validées (unité de stock), par article.
+
+	Chaque réception porte sa date attendue (date de livraison prévue, sinon date requise) et
+	`sellable_warehouse` : faux si l'entrepôt cible n'est pas un dépôt de vente (`depots`). Le
+	classement daté / en retard / sans date / hors horizon est fait par `analytics_decisions`.
+	"""
 	codes = sorted({code for code in item_codes if code})
 	if not codes:
 		return {}
 	rows = frappe.db.sql(
 		"""
-		select poi.item_code,
+		select poi.item_code, poi.parent, coalesce(nullif(poi.warehouse, ''), po.set_warehouse) as warehouse,
 			(poi.qty - coalesce(poi.received_qty, 0)) * coalesce(nullif(poi.conversion_factor, 0), 1) as qty,
 			coalesce(poi.expected_delivery_date, poi.schedule_date) as expected_date
 		from `tabPurchase Order Item` poi
@@ -154,18 +172,50 @@ def open_purchase_orders(company, item_codes) -> dict[str, list[dict]]:
 	for row in rows:
 		result[row.item_code].append(
 			{
+				"order": row.parent,
 				"qty": flt(row.qty),
 				"expected_date": str(getdate(row.expected_date)) if row.expected_date else None,
+				"warehouse": row.warehouse,
+				"sellable_warehouse": depots is None or not row.warehouse or row.warehouse in depots,
 			}
 		)
 	return dict(result)
 
 
+def batch_assignments(so_details) -> dict[str, list[dict]]:
+	"""Lots déjà affectés aux lignes de commande par les listes de préparation non annulées.
+
+	Quantité affectée = quantité prélevée si renseignée, sinon prévue (unité de stock). Les listes
+	déjà converties en BL sont neutralisées par l'engagement de la ligne (plafond appliqué ensuite).
+	"""
+	names = sorted({name for name in so_details if name})
+	if not names:
+		return {}
+	rows = frappe.db.sql(
+		"""
+		select pli.sales_order_item, pli.batch_no, pli.warehouse,
+			sum(if(ifnull(pli.picked_qty, 0) > 0, pli.picked_qty, pli.stock_qty)) as qty
+		from `tabPick List Item` pli
+		join `tabPick List` pl on pl.name = pli.parent
+		where pl.docstatus < 2 and pli.sales_order_item in %(names)s and coalesce(pli.batch_no, '') != ''
+		group by pli.sales_order_item, pli.batch_no, pli.warehouse
+		""",
+		{"names": tuple(names)},
+		as_dict=True,
+	)
+	result: dict[str, list[dict]] = defaultdict(list)
+	for row in rows:
+		result[row.sales_order_item].append(
+			{"batch_no": row.batch_no, "warehouse": row.warehouse, "qty": flt(row.qty)}
+		)
+	return dict(result)
+
+
 def stock_positions(company, item_codes, today, batches=None) -> dict[str, dict]:
-	"""Position de stock par article (voir définitions du module).
+	"""Position de stock par article (voir définitions du module), avec ses lignes d'engagement.
 
 	`batches` : soldes déjà lus par `batch_balances` (pour ne pas relire l'historique des lots) ;
-	à défaut, seuls les articles ayant un lot actif déjà périmé sont relus.
+	à défaut, seuls les articles ayant un lot dont la DLC est passée sont relus.
 	"""
 	codes = sorted({code for code in item_codes if code})
 	if not codes:
@@ -177,27 +227,30 @@ def stock_positions(company, item_codes, today, batches=None) -> dict[str, dict]
 		physical[row.item_code] += flt(row.actual_qty)
 		if row.warehouse not in depots:
 			vehicles[row.item_code] += flt(row.actual_qty)
-	reserved = open_reservations(codes)
-	ordered: dict[str, float] = defaultdict(float)
-	for (code, warehouse), qty in _open_ordered(codes).items():
-		if not warehouse or warehouse in depots:
-			ordered[code] += qty
+	commitments: dict[str, list[dict]] = defaultdict(list)
+	for line in open_commitment_lines(company, depots, codes):
+		commitments[line["item_code"]].append(line)
 	expired: dict[str, float] = defaultdict(float)
 	if batches is None:
-		batches = batch_balances(company, items_with_expiring_batches(today) & set(codes))
+		batches = batch_balances(company, items_with_expiring_batches(today, codes))
 	for row in batches:
 		if row["warehouse"] in depots and getdate(row["expiry_date"]) < getdate(today):
 			expired[row["item_code"]] += row["qty"]
 	return {
-		code: position(physical[code], vehicles[code], reserved.get(code), ordered[code], expired[code])
+		code: {
+			**position(physical[code], vehicles[code], commitments.get(code, []), expired[code]),
+			"commitment_lines": commitments.get(code, []),
+		}
 		for code in codes
 	}
 
 
-def position(physical, vehicles, reserved, ordered, expired) -> dict:
+def position(physical, vehicles, commitment_lines, expired) -> dict:
 	"""Calcul pur des quantités dérivées (voir définitions du module)."""
-	physical, vehicles = flt(physical), flt(vehicles)
-	reserved, ordered, expired = flt(reserved), flt(ordered), flt(expired)
+	physical, vehicles, expired = flt(physical), flt(vehicles), flt(expired)
+	reserved = sum(flt(line["reserved"]) for line in commitment_lines)
+	ordered = sum(flt(line["ordered"]) for line in commitment_lines)
+	committed = sum(flt(line["committed"]) for line in commitment_lines)
 	depot = physical - vehicles
 	sellable = max(depot - expired, 0.0)
 	return {
@@ -205,8 +258,10 @@ def position(physical, vehicles, reserved, ordered, expired) -> dict:
 		"vehicle_qty": round(vehicles, 3),
 		"depot_qty": round(depot, 3),
 		"expired_qty": round(expired, 3),
+		"sellable_qty": round(sellable, 3),
 		"reserved_qty": round(reserved, 3),
 		"open_order_qty": round(ordered, 3),
+		"committed_qty": round(committed, 3),
 		"available_qty": round(sellable - reserved, 3),
-		"net_available_qty": round(sellable - max(ordered, reserved), 3),
+		"net_available_qty": round(sellable - committed, 3),
 	}

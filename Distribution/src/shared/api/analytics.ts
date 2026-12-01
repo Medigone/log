@@ -49,6 +49,9 @@ export interface ItemPriority {
   rank: [number, boolean, number];
   code: AnalyticsAlertCode;
   amount: number;
+  category?: ImpactCategory;
+  horizon_days?: number | null;
+  confidence?: Confidence;
   reason: string;
 }
 
@@ -58,10 +61,42 @@ export interface ExpiryBatch {
   qty: number;
   expiry_date: string;
   days: number;
-  sellable_qty: number;
-  at_risk_qty: number;
+  /** Quantité probablement écoulée avant DLC ; null si le lot n'est pas évalué. */
+  sellable_qty: number | null;
+  /** Quantité à risque ; null si le lot n'est pas évalué. */
+  at_risk_qty: number | null;
+  not_evaluated_qty?: number | null;
   evaluated: boolean;
   expired: boolean;
+}
+
+/** Réceptions fournisseurs : seules les réceptions datées et non échues sont sûres. */
+export interface SupplySummary {
+  dated: number;
+  late: number;
+  undated: number;
+  beyond_horizon: number;
+  other_warehouse: number;
+}
+
+export interface StockoutScenario {
+  horizon_days: number;
+  first_shortage_in_days: number | null;
+  first_shortage_date: string | null;
+  depletion_date: string | null;
+  stockout_days: number;
+  unmet_qty: number;
+  recovery_date: string | null;
+  margin_at_risk: number;
+}
+
+export interface StockoutSimulation {
+  prudent: StockoutScenario;
+  optimistic: StockoutScenario;
+  supply: SupplySummary;
+  demand_qty: number;
+  committed_qty: number;
+  assumptions: string[];
 }
 
 /** Fiabilité de la marge selon la part du CA au coût estimé. */
@@ -125,18 +160,23 @@ export interface ItemAnalyticsRow {
   physical_qty?: number | null;
   vehicle_qty?: number | null;
   depot_qty?: number | null;
+  sellable_qty?: number | null;
   reserved_qty?: number | null;
   open_order_qty?: number | null;
+  committed_qty?: number | null;
   available_qty?: number | null;
   net_available_qty?: number | null;
   expired_qty?: number;
   expired_value?: number;
+  expiry_sellable_qty?: number;
+  expiry_not_evaluated_qty?: number;
   expiry_risk_days?: number | null;
   expiry_batches?: ExpiryBatch[];
   lead_time_days?: number | null;
   lead_time_source?: "item" | "default" | null;
   incoming_qty?: number;
-  incoming_in_lead_qty?: number;
+  supply?: SupplySummary | null;
+  stockout?: StockoutSimulation | null;
   cover_days: number | null;
   rotation: number | null;
   gmroi: number | null;

@@ -170,7 +170,7 @@ export function alertDetail(alert: AnalyticsAlert): string {
     case "expiry":
       return `${amount} probablement invendus avant DLC${alert.horizon_days != null ? ` (première échéance dans ${alert.horizon_days} j)` : ""}`;
     case "low_cover":
-      return `${formatDays(Number(value))} de disponible net · ${amount} de marge menacée`;
+      return `Rupture prévue dans ${formatDays(Number(value) + 1)} · ${amount} de marge menacée (retardée ou perdue)`;
     case "overstock":
       return `${formatDays(Number(value))} de stock · ${formatMoney(alert.impact)} en excès`;
     case "discount":
@@ -342,6 +342,11 @@ export function itemsCsv(rows: ItemAnalyticsRow[], stockAsOf?: string) {
     ["Disponible à la vente (qté)", (row) => row.available_qty],
     ["Disponible net (qté)", (row) => row.net_available_qty],
     ["Commandes fournisseurs (qté)", (row) => row.incoming_qty],
+    ["dont réceptions en retard (qté)", (row) => row.supply?.late],
+    ["dont réceptions sans date (qté)", (row) => row.supply?.undated],
+    ["Première rupture prévue", (row) => row.stockout?.prudent.first_shortage_date],
+    ["Quantité non servie à date (prudent)", (row) => row.stockout?.prudent.unmet_qty],
+    ["Lots non évalués (qté)", (row) => row.expiry_not_evaluated_qty],
     ["Délai de réappro (j)", (row) => row.lead_time_days],
     ["Dernière vente", (row) => row.last_sale],
     ["Évolution CA", (row) => row.revenue_delta],

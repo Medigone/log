@@ -127,7 +127,7 @@ describe("analyticsShared", () => {
     expect(alertDetail({ code: "expiry", tone: "danger", impact: 1200, value: "2026-11-01", estimated: true, horizon_days: 12 })).toMatch(
       /^≈ 1\s200 DZD probablement invendus avant DLC \(première échéance dans 12 j\)$/,
     );
-    expect(alertDetail({ code: "low_cover", tone: "warning", impact: 200, value: 5, estimated: true })).toMatch(/^5 j de disponible net · ≈ .* de marge menacée$/);
+    expect(alertDetail({ code: "low_cover", tone: "warning", impact: 200, value: 5, estimated: true })).toMatch(/^Rupture prévue dans 6 j · ≈ .* de marge menacée \(retardée ou perdue\)$/);
     expect(alertDetail({ code: "expired", tone: "danger", impact: 400, value: 8 })).toMatch(/^8 u\. en lots périmés/);
   });
 

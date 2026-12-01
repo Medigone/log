@@ -588,4 +588,72 @@ describe("ItemAnalyticsPage", () => {
     expect(lots).toHaveTextContent("Camion 1 · en véhicule");
     expect(lots).toHaveTextContent("périmé");
   });
+  it("présente la simulation de rupture et les approvisionnements incertains", async () => {
+    const scenario = {
+      horizon_days: 7,
+      first_shortage_in_days: 3,
+      first_shortage_date: "2026-10-08",
+      depletion_date: "2026-10-07",
+      stockout_days: 5,
+      unmet_qty: 250,
+      recovery_date: "2026-10-13",
+      margin_at_risk: 2500,
+    };
+    const withRisk = {
+      ...star,
+      physical_qty: 100,
+      sellable_qty: 100,
+      committed_qty: 0,
+      expiry_batches: [
+        { batch_no: "L9", warehouse: "Dépôt", qty: 50, expiry_date: "2099-01-01", days: 900, sellable_qty: null, at_risk_qty: null, not_evaluated_qty: 50, evaluated: false, expired: false },
+      ],
+      stockout: {
+        prudent: scenario,
+        optimistic: { ...scenario, unmet_qty: 0, stockout_days: 0, first_shortage_date: null, first_shortage_in_days: null, margin_at_risk: 0 },
+        supply: { dated: 500, late: 300, undated: 0, beyond_horizon: 0, other_warehouse: 0 },
+        demand_qty: 350,
+        committed_qty: 0,
+        assumptions: ["Horizon de 7 j (délai de réapprovisionnement ou seuil de couverture faible)"],
+      },
+    };
+    mocks.useItemAnalytics.mockReturnValue({
+      data: { message: { ...data, items: [withRisk, loss, dormant] } },
+      error: undefined,
+      isLoading: false,
+      isValidating: false,
+      mutate: vi.fn(),
+    });
+    mocks.useItemAnalyticsDetail.mockReturnValue({
+      data: {
+        message: {
+          item_code: "LAIT-1",
+          stock_uom: "N°",
+          unit_cost: 900,
+          list_price: null,
+          buying_price: null,
+          series: [],
+          customers: [],
+          customer_count: 0,
+          warehouses: [],
+          stock_as_of: "2026-10-05 14:32:00",
+          batches: [{ batch_no: "L9", warehouse: "Dépôt", in_vehicle: false, qty: 50, expiry_date: "2099-01-01" }],
+        },
+      },
+      error: undefined,
+      isLoading: false,
+    });
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(screen.getByRole("tab", { name: "Articles" }));
+    await user.click(within(screen.getByRole("table", { name: "Analyse par article" })).getByText("Lait 1er âge"));
+    const dialog = screen.getByRole("dialog", { name: "Lait 1er âge" });
+    const panel = within(dialog).getByRole("region", { name: /Risque de rupture/ });
+    expect(panel).toHaveTextContent(/Stock épuisé le07\/10\/2026/);
+    expect(panel).toHaveTextContent(/Scénario prudent08\/10\/2026 · 5 j · 250 N° non servies/);
+    expect(panel).toHaveTextContent(/Scénario optimistePas de rupture prévue/);
+    expect(panel).toHaveTextContent(/En retard \(incertaines\)300/);
+    expect(panel).toHaveTextContent(/≈ 2\s500/);
+    const lots = within(dialog).getByRole("region", { name: "Lots en stock" });
+    expect(lots).toHaveTextContent("non évalué");
+  });
 });

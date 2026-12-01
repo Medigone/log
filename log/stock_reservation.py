@@ -209,3 +209,65 @@ def allocate_reservations(lines, warehouse, exclude_order=None, consumed=None) -
 def _qty(value) -> str:
 	value = flt(value, 3)
 	return str(cint(value)) if value == cint(value) else str(value)
+
+
+def open_commitment_lines(company, warehouses, item_codes) -> list[dict]:
+	"""Engagements ouverts ligne par ligne, pour une société et ses entrepôts (lecture seule).
+
+	Même périmètre que les réservations (`_reservation_rows`) et les commandes (`_open_ordered`) :
+	commandes brouillon ou validées non clôturées, entrepôt de ligne ou de commande, diminuées de ce
+	qui a quitté le dépôt (`consumed_qty_by_so_item`), en unité de stock. Contrairement aux fonctions
+	transactionnelles, la société est filtrée explicitement et les lignes sans entrepôt ne sont prises
+	que pour cette société. Chaque ligne renvoie :
+	- `ordered` : reste à sortir ; `reserved` : réservation encore ouverte ;
+	- `committed` = max(ordered, reserved) : engagement de la ligne (une réservation au-delà du
+	  commandé, incohérente, n'est jamais perdue) ;
+	- `delivery_date` : date de livraison de la ligne, sinon de la commande.
+	"""
+	codes = sorted({code for code in item_codes if code})
+	if not codes:
+		return []
+	reserved_column = f"ifnull(soi.`{RESERVED_FIELD}`, 0)" if _has_reservation_field() else "0"
+	rows = frappe.db.sql(
+		f"""
+		select soi.name, soi.parent, soi.item_code,
+			ifnull(nullif(soi.warehouse, ''), so.set_warehouse) as warehouse,
+			if(ifnull(soi.stock_qty, 0) > 0, soi.stock_qty, soi.qty * ifnull(nullif(soi.conversion_factor, 0), 1)) as qty,
+			{reserved_column} as reserved,
+			coalesce(soi.delivery_date, so.delivery_date) as delivery_date
+		from `tabSales Order Item` soi
+		inner join `tabSales Order` so on so.name = soi.parent
+		where so.company = %(company)s and so.docstatus < 2 and so.status not in %(closed)s
+			and soi.item_code in %(codes)s
+		""",
+		{"company": company, "codes": codes, "closed": CLOSED_ORDER_STATUSES},
+		as_dict=True,
+	)
+	allowed = set(warehouses or [])
+	rows = [row for row in rows if not row.warehouse or row.warehouse in allowed]
+	return line_commitments(rows, consumed_qty_by_so_item(row.name for row in rows))
+
+
+def line_commitments(rows, consumed) -> list[dict]:
+	"""Calcul pur des engagements par ligne (voir `open_commitment_lines`)."""
+	result = []
+	for row in rows:
+		out = flt(consumed.get(row["name"]))
+		ordered = max(0.0, flt(row["qty"]) - out)
+		reserved = max(0.0, flt(row["reserved"]) - out)
+		committed = max(ordered, reserved)
+		if committed <= 1e-9:
+			continue
+		result.append(
+			{
+				"name": row["name"],
+				"order": row.get("parent"),
+				"item_code": row["item_code"],
+				"warehouse": row.get("warehouse"),
+				"ordered": round(ordered, 6),
+				"reserved": round(reserved, 6),
+				"committed": round(committed, 6),
+				"delivery_date": str(row["delivery_date"])[:10] if row.get("delivery_date") else None,
+			}
+		)
+	return result

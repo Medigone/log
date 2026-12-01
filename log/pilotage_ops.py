@@ -409,7 +409,9 @@ def _expiry(today) -> dict:
 	Quantités par entrepôt de la société (Stock Ledger), comme Analyses : `Batch.batch_qty` est global.
 	"""
 	company = _default_company()
-	candidates = sp.items_with_expiring_batches(add_days(today, EXPIRY_HORIZON_DAYS))
+	candidates = sp.items_with_expiring_batches(
+		add_days(today, EXPIRY_HORIZON_DAYS), sp.items_in_stock(company)
+	)
 	limit = getdate(add_days(today, EXPIRY_HORIZON_DAYS))
 	balances = [row for row in sp.batch_balances(company, candidates) if getdate(row["expiry_date"]) <= limit]
 	items = (

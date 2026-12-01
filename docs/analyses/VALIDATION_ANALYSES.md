@@ -120,47 +120,74 @@ Toute ligne remontée indique un écart. La reconstitution du stock moyen part d
 4. Saisir *Fiabilité élevée* ≥ *Fiabilité insuffisante* : l'enregistrement doit être refusé avec un message en français.
 5. Le seuil de péremption proche s'affiche en lecture seule. Il se modifie uniquement dans **Parametres Livraison** (source unique).
 
-## 4. Disponibilité réelle (lot 2)
+## 4. Disponibilité réelle (lots 2 et 2.1)
 
-Définitions, communes à `log/services/stock_position.py` et à la saisie de commande (`log/stock_reservation.py`) :
+Définitions de `log/services/stock_position.py`. Les engagements viennent de `stock_reservation.open_commitment_lines`, une fonction en lecture seule : le périmètre est la société et ses dépôts, ligne par ligne.
 
 | Quantité | Définition |
 |---|---|
 | Stock physique | Bin de tous les entrepôts de la société, véhicules compris |
 | Chargé en véhicules | Bin des entrepôts véhicules et de transit (marchandise engagée en livraison) |
 | Lots périmés au dépôt | Lots des dépôts dont la DLC est dépassée (le lot reste valable le jour de sa DLC) |
-| Réservé | Réservations ouvertes (`custom_qte_reservee`), diminuées de ce qui a quitté le dépôt |
-| Commandes en attente | Quantités commandées non sorties du dépôt (brouillons et validées, hors commandes clôturées) |
-| Disponible à la vente | Dépôts − lots périmés − réservations |
-| Disponible net | Dépôts − lots périmés − max(commandes en attente, réservations) |
+| Stock vendable | Physique − véhicules − lots périmés au dépôt |
+| Réservé | Σ par ligne de (réservation stockée − quantité sortie du dépôt), jamais négatif |
+| Commandes en attente | Σ par ligne de (quantité commandée − quantité sortie du dépôt) ; commandes brouillons et validées, hors statuts clôturés |
+| Engagement d'une ligne | max(reste à sortir, réservation ouverte) |
+| Disponible à la vente | Vendable − réservé |
+| Disponible net | Vendable − Σ engagements par ligne |
+
+- La quantité sortie du dépôt reprend la définition des réservations : BL validés, plus BL brouillons déjà chargés en véhicule.
+- Une ligne compte uniquement si son entrepôt (ligne, sinon commande) est un dépôt de la société, ou si elle n'a pas d'entrepôt et appartient à la société.
 
 Pour un article témoin, comparer **Disponible à la vente** avec la quantité proposée à la réservation dans l'écran de saisie de commande, en additionnant tous les dépôts.
 
 - Sans lot périmé au dépôt, les deux valeurs doivent concorder.
-- Avec des lots périmés, Analyses affiche moins. La saisie de commande ne retire pas les lots périmés du disponible ; la préparation, elle, réaffecte les lots périmés. Cet écart est volontaire et documenté. L'aligner relèverait d'une décision métier sur la saisie de commande, hors du périmètre des Analyses.
+- Avec des lots périmés, Analyses affiche moins, car la saisie de commande ne retire pas les lots périmés. Cet écart est volontaire. Le plan d'alignement est dans `docs/analyses/PLAN_STOCK_VENDABLE.md`.
 
-## 5. Lots et péremption FEFO (lot 2)
+## 5. Lots et péremption FEFO (lots 2 et 2.1)
 
-1. Pour l'article à DLC proche, comparer les lots de la fiche avec le rapport **Batch-Wise Balance History** (société, par entrepôt). Les quantités doivent correspondre entrepôt par entrepôt. `Batch.batch_qty`, qui est global toutes sociétés, n'est plus utilisé.
-2. Recalculer le risque à la main : ventes nettes de la période / jours = rythme quotidien.
-   - Les réservations sortent en premier, sur les lots aux DLC les plus courtes.
-   - Chaque lot est vendable jusqu'à sa DLC ; ce qui reste à cette date est « à risque ».
-   - Les lots au-delà de 180 jours sont « non évalués ».
-3. Les lots déjà périmés apparaissent dans l'alerte **Lots périmés** (palier Urgent), jamais dans le risque futur.
-4. Pilotage › Stock (bloc péremption) : les montants doivent désormais exclure les lots des autres sociétés.
+1. **Soldes de lots.** Pour chaque lot, la fiche doit afficher, entrepôt par entrepôt, la même quantité que le rapport **Batch-Wise Balance History** (société, par entrepôt).
+   - Les mouvements signés des deux sources sont additionnés avant de garder les soldes positifs : bundles de lots (`Serial and Batch Entry`) et ancien champ `batch_no`.
+   - Les lots désactivés encore en stock sont comptés.
+   - `Batch.batch_qty` n'est plus utilisé, même pour la présélection des articles.
+2. **Simulation jour par jour.** Le jour 1 est demain.
+   - La demande cumulée au jour t vaut max(engagements dus jusqu'à t, rythme historique × t). Une commande n'est ajoutée à la prévision que pour la part qui la dépasse.
+   - Un engagement sort à sa date de livraison. S'il n'a pas de date ou si elle est passée, il sort dès demain.
+   - Si une liste de préparation non annulée a affecté un lot à la ligne, c'est ce lot qui sort, s'il est encore valable à la date de livraison.
+   - Le reste de la demande écoule les lots valables par DLC croissante.
+3. Chaque lot est classé dans une seule catégorie : périmé, probablement écoulé, à risque (reste à sa DLC), ou non évalué (DLC au-delà de 180 jours, ni écoulable ni à risque).
+4. Les lots déjà périmés apparaissent dans l'alerte **Lots périmés** (palier Urgent), jamais dans le risque futur.
+5. Pilotage › Stock (bloc péremption) : les montants excluent les lots des autres sociétés.
 
-## 6. Rupture (lot 2)
+## 6. Rupture (lot 2.1 : simulation chronologique)
 
-Pour un best-seller, avec D = rythme quotidien et L = délai de réapprovisionnement :
+**Paramètres.**
+- Horizon H = max(délai de réapprovisionnement, seuil de couverture faible).
+- Le délai est celui de l'article (*Lead Time in days*), sinon le délai par défaut des paramètres.
+- Stock initial = stock vendable.
+- Demande = même chronologie que pour la péremption (engagements à leur date, sans double comptage avec la prévision).
 
-- couverture disponible = disponible net / D ;
-- couverture projetée = (disponible net + commandes fournisseurs attendues sous L jours) / D.
+**Commandes fournisseurs.** Le reste à recevoir est en unité de stock. Chaque réception est classée ainsi :
 
-L est le délai de l'article (*Lead Time in days*), ou le délai par défaut des paramètres. L'alerte « Risque de rupture » apparaît si la couverture disponible est sous le seuil de couverture faible, ou si la couverture projetée est inférieure à L.
+| Catégorie | Règle | Scénario prudent | Scénario optimiste |
+|---|---|---|---|
+| Datée | Date attendue (livraison prévue, sinon date requise) entre aujourd'hui et J+H | Comptée à sa date | Comptée |
+| En retard | Date attendue dépassée | Non comptée | Supposée arriver aujourd'hui |
+| Sans date | Aucune date | Non comptée | Supposée arriver aujourd'hui |
+| Hors horizon | Après J+H | Non comptée | Non comptée |
+| Entrepôt hors vente | Entrepôt cible qui n'est pas un dépôt | Non comptée | Non comptée |
 
-Montant affiché = jours de rupture probables × marge journalière moyenne. Il est toujours précédé de « ≈ » et rangé dans « Marge future menacée ».
+**Conventions de la simulation.**
+- Une réception du jour d sert la demande à partir du jour d + 1.
+- La demande non servie est reportée et servie en priorité à l'arrivage suivant. Elle n'est **pas** comptée d'office comme une vente perdue.
+- Marge menacée = quantité non servie à sa date × marge unitaire moyenne de la période. Elle peut être retardée ou perdue.
 
-Créer une commande fournisseur couvrant le délai : l'alerte doit disparaître ou son montant tomber à 0.
+**Résultats par scénario.** Date d'épuisement, date de la première rupture, nombre de jours de rupture, quantité non servie à sa date, date de retour à la disponibilité, marge menacée. S'y ajoutent les hypothèses retenues et le détail des approvisionnements.
+
+L'alerte « Risque de rupture » suit le **scénario prudent**. Sa fiabilité est « Estimation » si :
+- le délai utilisé est le délai par défaut ;
+- ou des réceptions en retard ou sans date existent ;
+- ou la marge n'est que d'une fiabilité modérée.
 
 ## 7. Impacts et priorités (lot 2)
 
@@ -171,6 +198,130 @@ Créer une commande fournisseur couvrant le délai : l'alerte doit disparaître 
 | Ordre des actions | Urgent → Prioritaire → À planifier ; dans un palier, données fiables avant peu fiables, puis montant décroissant |
 | Justification | Chaque action affiche « Pourquoi : … » (palier, motif, délai, fiabilité) |
 | Export | Une colonne par nature d'impact, plus la priorité et sa justification |
+
+## 7 bis. Scénarios de contrôle du lot 2.1
+
+Toutes les requêtes ci-dessous sont en **lecture seule**. Remplacer `<Société>`, `<Article>`, `<Lot>` et les dates.
+
+### S1. Article avec historique de lots migrés
+
+- **Données** : article dont les entrées anciennes portent `Stock Ledger Entry.batch_no` sans bundle, et les sorties récentes un *Serial and Batch Bundle*.
+- **Attendu** : solde du lot = entrées anciennes + sorties récentes (signées), égal au rapport *Batch-Wise Balance History*. Un lot entièrement sorti n'apparaît pas.
+- **Contrôle** :
+  ```sql
+  select src, warehouse, sum(qty) from (
+    select 'bundle' src, sbe.warehouse, sbe.qty
+    from `tabStock Ledger Entry` sle join `tabSerial and Batch Entry` sbe on sbe.parent = sle.serial_and_batch_bundle
+    where sle.is_cancelled = 0 and sle.company = '<Société>' and sbe.batch_no = '<Lot>'
+    union all
+    select 'ancien', sle.warehouse, sle.actual_qty
+    from `tabStock Ledger Entry` sle
+    where sle.is_cancelled = 0 and sle.company = '<Société>' and sle.batch_no = '<Lot>'
+      and coalesce(sle.serial_and_batch_bundle, '') = ''
+  ) t group by src, warehouse with rollup;
+  ```
+- **Point d'attention** : si une écriture porte **à la fois** `batch_no` et un bundle, Analyses ne la compte qu'une fois (via le bundle). Le signaler si le rapport natif diffère.
+
+### S2. Article avec plusieurs lots de péremptions différentes
+
+- **Données** : 3 lots de DLC J+10, J+40 et J+400 ; ventes régulières.
+- **Attendu** :
+  - le lot à J+10 s'écoule en premier ;
+  - le reste d'un lot à sa DLC est « à risque » ;
+  - le lot à J+400 est « non évalué ».
+- **Contrôle** : recalcul manuel avec le rythme quotidien = ventes nettes de la période / jours (colonne *Qté vendue* de l'export / durée).
+
+### S3. Article avec rupture avant réception fournisseur
+
+- **Données** : stock vendable 100, environ 50 ventes par jour, commande fournisseur de 500 attendue à J+7, délai 7 jours.
+- **Attendu** :
+  - stock épuisé à J+2 ;
+  - rupture du J+3 au J+7, soit 5 jours ;
+  - 250 unités non servies à leur date ;
+  - retour à la disponibilité à J+8 ;
+  - marge menacée ≈ 250 × marge unitaire.
+- **Contrôle** : panneau « Risque de rupture » de la fiche et colonnes de l'export (*Première rupture prévue*, *Quantité non servie à date*).
+
+### S4. Commande fournisseur en retard
+
+- **Données** : commande fournisseur validée dont la date de livraison prévue est dépassée et qui n'est pas entièrement reçue.
+- **Attendu** :
+  - quantité classée « En retard (incertaines) » ;
+  - absente du scénario prudent, présente dans le scénario optimiste ;
+  - fiabilité de l'alerte : « Estimation ».
+- **Contrôle** :
+  ```sql
+  select po.name, poi.item_code, poi.expected_delivery_date, poi.schedule_date,
+    (poi.qty - poi.received_qty) * poi.conversion_factor as reste_stock
+  from `tabPurchase Order Item` poi join `tabPurchase Order` po on po.name = poi.parent
+  where po.docstatus = 1 and po.company = '<Société>' and po.status not in ('Closed','Completed','On Hold','Delivered')
+    and poi.item_code = '<Article>' and poi.qty > poi.received_qty;
+  ```
+
+### S5. Commande fournisseur sans date
+
+- **Données** : ligne de commande fournisseur sans date de livraison prévue ni date requise. Cette dernière est en principe obligatoire ; à vérifier sur des données importées.
+- **Attendu** : quantité classée « Sans date (incertaines) » ; même traitement que S4.
+
+### S6. Article périmé encore présent physiquement
+
+- **Données** : lot de DLC passée, encore en stock au dépôt, éventuellement désactivé.
+- **Attendu** :
+  - alerte « Lots périmés » (Urgent) ;
+  - stock vendable = physique − véhicules − quantité de ce lot ;
+  - la valeur du lot n'est pas comptée dans le capital immobilisé ;
+  - la saisie de commande affiche encore cette quantité comme disponible (écart documenté).
+- **Contrôle** : requête de S1 avec le lot périmé ; rapport *Stock Balance* pour le physique.
+
+### S7. Commande réservée livrée après la péremption d'un lot
+
+- **Données** : lot de 100 expirant à J+5 ; commande réservée de 100, date de livraison J+15 ; pas de liste de préparation.
+- **Attendu** : le lot reste « à risque » pour 100. La réservation ne le protège pas, car elle sort à J+15 sur un lot encore valable.
+- **Variante** : une liste de préparation affecte un autre lot à la ligne. C'est ce lot-là qui sort à la date de livraison.
+- **Contrôle** :
+  ```sql
+  select soi.name, soi.item_code, soi.stock_qty, soi.custom_qte_reservee,
+    coalesce(soi.delivery_date, so.delivery_date) as livraison, pli.batch_no, pli.picked_qty, pl.docstatus
+  from `tabSales Order Item` soi join `tabSales Order` so on so.name = soi.parent
+  left join `tabPick List Item` pli on pli.sales_order_item = soi.name
+  left join `tabPick List` pl on pl.name = pli.parent
+  where so.company = '<Société>' and soi.item_code = '<Article>' and so.docstatus < 2;
+  ```
+
+### S8. Article présent dans plusieurs entrepôts
+
+- **Données** : stock au dépôt principal, dans un second dépôt et dans un véhicule.
+- **Attendu** :
+  - physique = somme des trois ;
+  - « dont chargé en véhicules » = quantité du véhicule ;
+  - les lots affichent leur entrepôt, avec la mention « en véhicule » ;
+  - seuls les lots des dépôts entrent dans le calcul FEFO.
+- **Contrôle** : *Stock Balance* par entrepôt, et la requête :
+  ```sql
+  select b.warehouse, w.warehouse_type, b.actual_qty
+  from `tabBin` b join `tabWarehouse` w on w.name = b.warehouse
+  where b.item_code = '<Article>' and w.company = '<Société>';
+  ```
+
+### S9. Commande partiellement livrée
+
+- **Données** : ligne de 10 unités, BL validé de 4, réservation stockée 8.
+- **Attendu** :
+  - Analyses : reste à sortir 6, réservé 4, engagement 6 ;
+  - Pilotage › Stock : 2 unités non réservées comptées dans « Lignes non réservées ».
+- **Contrôle** :
+  ```sql
+  select soi.name, soi.stock_qty, soi.custom_qte_reservee,
+    (select sum(dni.stock_qty) from `tabDelivery Note Item` dni join `tabDelivery Note` dn on dn.name = dni.parent
+     where dni.so_detail = soi.name and dn.is_return = 0
+       and (dn.docstatus = 1 or (dn.docstatus = 0 and dn.custom_stock_transferred = 1))) as sorti
+  from `tabSales Order Item` soi where soi.name = '<Ligne>';
+  ```
+
+### S10. Contrôle multi-société (si une seconde société de test existe)
+
+- **Données** : même article commandé et réservé dans deux sociétés.
+- **Attendu** : les engagements, lots et commandes fournisseurs d'une société n'apparaissent pas dans l'analyse de l'autre.
 
 ## 8. Benchmark
 
