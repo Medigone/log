@@ -332,7 +332,7 @@ bench --site <recette> execute log.analytics_benchmark.run
 bench --site <recette> execute log.analytics_benchmark.run --kwargs "{'periods': [30, 90, 365, 730], 'runs': 3}"
 ```
 
-Pour chaque période (30, 90, 365 et 730 jours se terminant aujourd'hui) et chaque vue (Articles, Clients), le script affiche et renvoie :
+Pour chaque période (30, 90, 365 et 730 jours se terminant aujourd'hui) et chaque vue (Articles, Clients, Pilotage › Stock), le script affiche et renvoie :
 
 - le temps total : meilleur et pire sur `runs` exécutions ;
 - le temps SQL (somme des requêtes) et le temps Python (total − SQL) ;
@@ -361,20 +361,6 @@ Points d'attention connus :
 
 - ERPNext v16 n'indexe pas `Stock Ledger Entry.posting_date` seul, et l'index `(item_code, warehouse, posting_datetime, creation)` ne sert pas à un filtre par date sur tous les articles. La requête du stock moyen parcourt donc le Stock Ledger de la société.
 - Les soldes de lots ne sont lus que pour les articles ayant un lot à moins de 180 jours de sa DLC. Pour ces articles, ils passent par l'index qui commence par `item_code`.
-- **Aucun index ni cache ne doit être ajouté avant ces mesures.** Si le total à 730 jours dépasse l'objectif fixé (proposition : 5 s), les options à étudier dans l'ordre sont :
-  1. un index sur `Stock Ledger Entry (posting_date)` ;
-  2. un cache par société, période et paramètres, invalidé à chaque Stock Ledger Entry ou BL validé ;
-  3. des instantanés journaliers.
+- **Aucun index ni cache ne doit être ajouté avant ces mesures.** Si le total à 730 jours dépasse l'objectif fixé (proposition : 5 s), les options à étudier sont listées dans `RECETTE.md` §6.2. La mesure sur jeu synthétique désigne d'abord la lecture des soldes de lots dans les bundles.
 
-Consigner les résultats dans le tableau suivant :
-
-| Période | Vue | Total (s) | SQL (s) | Python (s) | Requêtes | JSON (Ko) | Lignes | Temps navigateur (s) |
-|---|---|---|---|---|---|---|---|---|
-| 30 j | Articles | | | | | | | |
-| 30 j | Clients | | | | | | | |
-| 90 j | Articles | | | | | | | |
-| 90 j | Clients | | | | | | | |
-| 365 j | Articles | | | | | | | |
-| 365 j | Clients | | | | | | | |
-| 730 j | Articles | | | | | | | |
-| 730 j | Clients | | | | | | | |
+Les résultats se consignent dans `RECETTE.md` §6.3. Le §6.2 donne une référence indicative, mesurée sur un jeu synthétique (`log.tests.benchmark_dataset`) : ce ne sont pas des données Modern Pharma. Le §6.1 décrit aussi la mesure sous charge (`log.analytics_benchmark.load`).
