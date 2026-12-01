@@ -26,7 +26,11 @@ class TestDistributionDepartureWorkflow(unittest.TestCase):
 			meta=SimpleNamespace(has_field=lambda name: True),
 			save=Mock(),
 		)
-		doc.bons_de_livraison = [SimpleNamespace(bon_de_livraison="DN-1"), SimpleNamespace(bon_de_livraison="DN-2")]
+		# Depuis le regroupement des BL d'un même client en une visite, chaque ligne porte son client.
+		doc.bons_de_livraison = [
+			SimpleNamespace(bon_de_livraison="DN-1", customer="CUST-1"),
+			SimpleNamespace(bon_de_livraison="DN-2", customer="CUST-2"),
+		]
 		for key, value in overrides.items():
 			setattr(doc, key, value)
 		doc.get = lambda key, default=None: getattr(doc, key, default)
@@ -40,7 +44,9 @@ class TestDistributionDepartureWorkflow(unittest.TestCase):
 			"_lock_delivery_note": patch.object(distribution, "_lock_delivery_note"),
 			"_assert_driver_route": patch.object(distribution, "_assert_driver_route"),
 			"_refresh_document_timestamp": patch.object(distribution, "_refresh_document_timestamp"),
-			"_serialize_route": patch.object(distribution, "_serialize_route", return_value={"name": route.name}),
+			"_serialize_route": patch.object(
+				distribution, "_serialize_route", return_value={"name": route.name}
+			),
 			"get_doc": patch.object(distribution.frappe, "get_doc", return_value=route),
 			"throw": patch.object(distribution.frappe, "throw", side_effect=_raise_throw),
 			"translate": patch.object(distribution, "_", side_effect=lambda message, *args: message),
@@ -91,7 +97,9 @@ class TestDistributionDepartureWorkflow(unittest.TestCase):
 			route,
 			{
 				"now": patch.object(distribution, "now_datetime", return_value="2026-08-28 08:00:00"),
-				"status": patch("log.livraison_hooks.calculate_livraison_status_from_bls", return_value="En cours"),
+				"status": patch(
+					"log.livraison_hooks.calculate_livraison_status_from_bls", return_value="En cours"
+				),
 				"assign": patch.object(distribution, "_set_delivery_note_assignment"),
 			},
 		)
@@ -111,12 +119,28 @@ class TestDistributionDepartureWorkflow(unittest.TestCase):
 			statut_chargement="Chargé",
 			stock_entry_chargement="STE-1",
 		)
-		note = SimpleNamespace(custom_statut="Préparé", custom_last_delivery_request_id=None, get=lambda key, default=None: getattr(note, key, default))
+		note = SimpleNamespace(
+			name="DN-1",
+			docstatus=0,
+			custom_statut="Préparé",
+			custom_last_delivery_request_id=None,
+			get=lambda key, default=None: getattr(note, key, default),
+		)
 
 		def get_doc(doctype, name=None):
 			return route if doctype == "Livraison" else note
 
-		patches = self._rpc(route, {"get_doc": patch.object(distribution.frappe, "get_doc", side_effect=get_doc)})
+		def get_value(doctype, name=None, fieldname=None, *args, **kwargs):
+			# Client du BL lu par le regroupement des visites (_visit_documents).
+			return "CUST-1" if (doctype, name, fieldname) == ("Delivery Note", "DN-1", "customer") else None
+
+		patches = self._rpc(
+			route,
+			{
+				"get_doc": patch.object(distribution.frappe, "get_doc", side_effect=get_doc),
+				"get_value": patch.object(distribution.frappe.db, "get_value", side_effect=get_value),
+			},
+		)
 		self._enter(patches)
 		try:
 			with self.assertRaises(Exception) as raised:
