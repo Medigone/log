@@ -130,3 +130,83 @@ class TestObjectives(unittest.TestCase):
 
 	def test_without_target(self):
 		self.assertIsNone(pl.objective_progress(100, None, "2026-10-01", TODAY)["progress"])
+
+
+def _line(name, stock_qty, reserved, *, parent="SO-1", factor=1, rate=100):
+	return {
+		"name": name,
+		"parent": parent,
+		"stock_qty": stock_qty,
+		"reserved": reserved,
+		"conversion_factor": factor,
+		"base_net_rate": rate,
+	}
+
+
+class TestUnreservedShortage(unittest.TestCase):
+	def test_partially_delivered_line_counts_its_unreserved_rest(self):
+		# 10 commandés, 4 livrés, réservation stockée 8 (= 4 sortis + 4 ouverts) : il manque 2.
+		result = pl.unreserved_shortage([_line("L1", 10, 8)], {"L1": 4})
+		self.assertEqual(result, {"lines": 1, "orders": 1, "value": 200})
+
+	def test_fully_covered_line_is_not_a_shortage(self):
+		self.assertEqual(pl.unreserved_shortage([_line("L1", 10, 10)], {"L1": 4})["lines"], 0)
+
+	def test_delivered_quantity_without_reservation_is_not_missing(self):
+		# Ligne livrée (ou chargée) sans réservation préalable : rien ne reste à couvrir.
+		self.assertEqual(pl.unreserved_shortage([_line("L1", 10, 0)], {"L1": 10})["lines"], 0)
+		partial = pl.unreserved_shortage([_line("L1", 10, 0)], {"L1": 6})
+		self.assertEqual(partial["value"], 400)
+
+	def test_value_uses_the_sales_unit(self):
+		# Carton de 12 à 1 200 DA : 24 unités manquantes = 2 cartons = 2 400 DA.
+		result = pl.unreserved_shortage([_line("L1", 36, 12, factor=12, rate=1200)], {})
+		self.assertEqual(result["value"], 2400)
+		# Facteur inférieur à 1 (unité de vente plus petite que l'unité de stock).
+		small = pl.unreserved_shortage([_line("L1", 1, 0, factor=0.5, rate=10)], {})
+		self.assertEqual(small["value"], 20)
+
+	def test_orders_are_counted_once(self):
+		lines = [_line("L1", 5, 0), _line("L2", 5, 0), _line("L3", 5, 0, parent="SO-2")]
+		self.assertEqual(pl.unreserved_shortage(lines, {})["orders"], 2)
+
+
+class TestUnreservedShortageQuery(unittest.TestCase):
+	def test_query_uses_reservation_scope_and_consumed_quantities(self):
+		from unittest.mock import MagicMock, patch
+
+		import frappe
+
+		from log import pilotage_ops, stock_reservation
+
+		db = MagicMock()
+		db.has_column.return_value = True
+		db.sql.return_value = [
+			frappe._dict(
+				name="L1", parent="SO-1", stock_qty=10, conversion_factor=1, base_net_rate=100, reserved=8
+			)
+		]
+		with (
+			patch.object(frappe.local, "db", db, create=True),
+			patch.object(stock_reservation, "consumed_qty_by_so_item", return_value={"L1": 4}) as consumed,
+		):
+			result = pilotage_ops._unreserved_shortage("CO")
+		query, values = db.sql.call_args.args
+		self.assertIn("< soi.stock_qty", query)
+		self.assertNotIn("delivered_qty", query)
+		self.assertEqual(values["closed"], stock_reservation.CLOSED_ORDER_STATUSES)
+		self.assertEqual(list(consumed.call_args.args[0]), ["L1"])
+		self.assertEqual(result, {"lines": 1, "orders": 1, "value": 200})
+
+	def test_missing_reservation_field_means_no_shortage(self):
+		from unittest.mock import MagicMock, patch
+
+		import frappe
+
+		from log import pilotage_ops
+
+		db = MagicMock()
+		db.has_column.return_value = False
+		with patch.object(frappe.local, "db", db, create=True):
+			self.assertEqual(pilotage_ops._unreserved_shortage("CO"), {"lines": 0, "orders": 0, "value": 0.0})
+		db.sql.assert_not_called()

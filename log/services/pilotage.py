@@ -181,6 +181,28 @@ def group_outcomes(rows, key) -> list[dict]:
 # --- Stock -----------------------------------------------------------------------
 
 
+def unreserved_shortage(lines, consumed) -> dict:
+	"""Lignes de commande dont une partie restant à livrer n'est pas couverte par une réservation.
+
+	`reserved` (`custom_qte_reservee`) compte la réservation ouverte et ce qui a déjà quitté le dépôt ;
+	`consumed` = quantité sortie par ligne (`stock_reservation.consumed_qty_by_so_item` : BL validés et
+	BL brouillons chargés). Reste non réservé = qté commandée - max(réservé, sorti), en unité de stock ;
+	valorisé au prix net de la ligne (unité de vente : qté stock / facteur de conversion).
+	"""
+	count, orders, value = 0, set(), 0.0
+	for line in lines:
+		missing = flt(line.get("stock_qty")) - max(
+			flt(line.get("reserved")), flt(consumed.get(line.get("name")))
+		)
+		if missing <= 1e-9:
+			continue
+		factor = flt(line.get("conversion_factor")) or 1.0
+		count += 1
+		orders.add(line.get("parent"))
+		value += missing / factor * flt(line.get("base_net_rate"))
+	return {"lines": count, "orders": len(orders), "value": money(value)}
+
+
 def expiry_exposure(batches, today, *, limit: int = 20) -> dict:
 	"""Valeur à risque par échéance de DLC, lot par lot, et liste par article (plus proche DLC d'abord).
 

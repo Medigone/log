@@ -476,10 +476,32 @@ def _inventory_gaps(from_date, to_date) -> list[dict]:
 	return result
 
 
+def _unreserved_shortage(company) -> dict:
+	"""Lignes de commandes validées dont le reste à livrer n'est pas entièrement réservé."""
+	from log.stock_reservation import CLOSED_ORDER_STATUSES, RESERVED_FIELD, consumed_qty_by_so_item
+
+	if not frappe.db.has_column("Sales Order Item", RESERVED_FIELD):
+		return {"lines": 0, "orders": 0, "value": 0.0}
+	# Présélection : une ligne ne peut manquer que si sa réservation stockée (qui inclut ce qui est déjà
+	# sorti du dépôt) est sous la quantité commandée ; le calcul exact est fait dans `unreserved_shortage`.
+	lines = frappe.db.sql(
+		f"""
+		select soi.name, soi.parent, soi.stock_qty, soi.conversion_factor, soi.base_net_rate,
+			ifnull(soi.`{RESERVED_FIELD}`, 0) as reserved
+		from `tabSales Order Item` soi join `tabSales Order` so on so.name = soi.parent
+		where so.docstatus = 1 and so.company = %(company)s and ifnull(so.per_delivered, 0) < 100
+			and so.status not in %(closed)s
+			and ifnull(soi.`{RESERVED_FIELD}`, 0) < soi.stock_qty
+		""",
+		{"company": company, "closed": CLOSED_ORDER_STATUSES},
+		as_dict=True,
+	)
+	return pl.unreserved_shortage(lines, consumed_qty_by_so_item(row.name for row in lines))
+
+
 @frappe.whitelist()
 def get_stock_operations(from_date=None, to_date=None):
 	_require(MANAGER_ROLES)
-	from log.stock_reservation import RESERVED_FIELD
 
 	company = _default_company()
 	from_date, to_date = _period(from_date, to_date)
@@ -508,21 +530,7 @@ def get_stock_operations(from_date=None, to_date=None):
 		(company, today),
 		as_dict=True,
 	)[0]
-	shortage = {"lines": 0, "orders": 0, "value": 0.0}
-	if frappe.db.has_column("Sales Order Item", RESERVED_FIELD):
-		row = frappe.db.sql(
-			f"""
-			select count(*) as line_count, count(distinct so.name) as orders,
-				sum((soi.stock_qty - ifnull(soi.`{RESERVED_FIELD}`, 0)) * soi.base_net_rate / greatest(soi.conversion_factor, 1)) as value
-			from `tabSales Order Item` soi join `tabSales Order` so on so.name = soi.parent
-			where so.docstatus = 1 and so.company = %s and ifnull(so.per_delivered, 0) < 100
-				and so.status not in ('Closed', 'Completed', 'On Hold')
-				and ifnull(soi.`{RESERVED_FIELD}`, 0) < soi.stock_qty - ifnull(soi.delivered_qty, 0) * soi.conversion_factor
-			""",
-			company,
-			as_dict=True,
-		)[0]
-		shortage = {"lines": cint(row.line_count), "orders": cint(row.orders), "value": pl.money(row.value)}
+	shortage = _unreserved_shortage(company)
 	picking_errors = frappe.db.count(
 		"Exception Distribution",
 		{
