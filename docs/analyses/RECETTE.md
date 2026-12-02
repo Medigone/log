@@ -8,6 +8,7 @@ Procédure unique de recette avant intégration dans `develop`.
 
 Documents annexes :
 
+- `ETAT_DU_PROJET.md` : décisions validées, définitions des indicateurs, garanties et limites, roadmap ;
 - `VALIDATION_ANALYSES.md` : requêtes SQL de contrôle en lecture seule et scénarios S1 à S10 ;
 - `PLAN_STOCK_VENDABLE.md` : définition du stock vendable ;
 - `RECOMMANDATION_RECEPTION.md` : constat sur la réception des lots périmés.

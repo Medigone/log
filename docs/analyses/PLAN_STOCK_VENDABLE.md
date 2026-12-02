@@ -1,6 +1,7 @@
-# Plan d'alignement du stock vendable : proposition à valider
+# Plan d'alignement du stock vendable (document historique)
 
-Statut : **validé, puis implémenté** sur la branche `claude/hopeful-fermat-k8ndh2`, en attente de recette (`RECETTE.md`).
+Statut : **validé, implémenté, puis validé techniquement le 2026-12-02**. En attente de la recette (`RECETTE.md`).
+Les règles en vigueur sont dans `ETAT_DU_PROJET.md` §4. Ce document garde l'analyse initiale.
 
 Écarts par rapport à la proposition initiale, décidés à la validation :
 
